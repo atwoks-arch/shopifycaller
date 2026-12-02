@@ -32,13 +32,13 @@ app.use(express.json({
 }));
 
 // Deployment diagnostic: open /api/health to confirm which backend build is live.
-const ATWOK_API_BUILD = 'atwok-shopify-sync-fulfillment-2026-11-28-v2';
+const ATWOK_API_BUILD = 'atwok-automation-scanning-dispatch-rto-2026-12-02-v1';
 app.get('/api/health', (req, res) => {
   res.status(200).json({
     success: true,
     service: 'ATWOK Backend',
     build: ATWOK_API_BUILD,
-    trackingWhatsAppRoute: 'POST /api/whatsapp/tracking/send', automationRoutes: true
+    trackingWhatsAppRoute: 'POST /api/whatsapp/tracking/send', rtoWhatsAppRoute: 'POST /api/whatsapp/rto/send', automationRoutes: true
   });
 });
 
@@ -656,6 +656,44 @@ app.post('/api/shopify/sync-new-orders', requireShopifySyncSession, async (req, 
     return res.status(502).json({ success: false, message: error.response?.data?.errors?.[0]?.message || error.message || 'Shopify sync failed.' });
   } finally {
     shopifySyncInProgress = false;
+  }
+});
+
+
+// ============================================================
+// SHOPIFY DATE-WISE ORDER COUNT ONLY (NO ORDER RECORD FETCH)
+// ============================================================
+app.get('/api/shopify/orders-count', requireShopifySyncSession, async (req, res) => {
+  const date = String(req.query.date || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    return res.status(400).json({ success: false, message: 'Provide date in YYYY-MM-DD format.' });
+  }
+  try {
+    const [year, month, day] = date.split('-').map(Number);
+    const startLocal = new Date(Date.UTC(year, month - 1, day, -5, -30, 0, 0));
+    const endLocal = new Date(startLocal.getTime() + 24 * 60 * 60 * 1000);
+    const search = `created_at:>=${startLocal.toISOString()} created_at:<${endLocal.toISOString()}`;
+    const query = `query ShopifyOrdersCount($search: String!) {
+      ordersCount(query: $search) { count precision }
+    }`;
+    const data = await shopifyGraphql(query, { search });
+    const result = data?.ordersCount;
+    if (!result || typeof result.count !== 'number') {
+      throw new Error('Shopify did not return an order count.');
+    }
+    return res.json({
+      success: true,
+      date,
+      timezone: 'Asia/Kolkata',
+      count: result.count,
+      precision: result.precision || 'EXACT'
+    });
+  } catch (error) {
+    console.error('Shopify date-wise order count failed:', error.response?.data || error.message);
+    return res.status(502).json({
+      success: false,
+      message: error.response?.data?.errors?.[0]?.message || error.message || 'Could not retrieve Shopify order count.'
+    });
   }
 });
 
@@ -1421,15 +1459,25 @@ function buildTrackingDispatchMessage(order, trackingId) {
   const supportPhone = String(process.env.ATWOK_SUPPORT_PHONE || '').trim();
   const trackingLink = `https://speedpost.live/track?n=${encodeURIComponent(trackingId)}`;
 
+  const startDate = new Date();
+  startDate.setDate(startDate.getDate() + 3);
+  const endDate = new Date();
+  endDate.setDate(endDate.getDate() + 4);
+  const dateFormat = new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric'
+  });
+  const expectedDelivery = `${dateFormat.format(startDate)} – ${dateFormat.format(endDate)}`;
+
   return (
     `📦 ATWOK – ORDER DISPATCH UPDATE\n\n` +
     `Hello ${customerName}! 👋\n\n` +
     `Your order has been dispatched!\n\n` +
     `Product: ${productName}\n` +
+    `Tracking ID: ${trackingId}\n` +
     `Amount: ₹${amount}\n` +
     `Payment Mode: ${paymentMode}\n` +
     (address ? `Delivery Address: ${address}\n` : '') +
-    `\n🚚 Estimated delivery: 3–4 days through India Post Speed Post.\n\n` +
+    `\n🚚 Expected delivery: ${expectedDelivery} (estimated, through India Post Speed Post).\n\n` +
     `Thank you for choosing ATWOK! ❤️\n` +
     (supportPhone ? `For support: ${supportPhone}\n` : '') +
     `\n📍 Track Your Order:\n${trackingLink}\n\n` +
@@ -1667,6 +1715,102 @@ app.post('/api/whatsapp/tracking/send', requireWhatsAppHubSession, async (req, r
     total: orderDocIds.length,
     delayBetweenMessagesMs: WHATSAPP_BULK_SEND_DELAY_MS
   });
+});
+
+// ============================================================
+// RTO RECEIVED -> CUSTOMER WHATSAPP MESSAGE
+// Triggered only by a successful RTO barcode scan from the frontend.
+// ============================================================
+app.post('/api/whatsapp/rto/send', requireWhatsAppHubSession, async (req, res) => {
+  const orderDocId = String(req.body?.orderDocId || '').trim();
+  const requestedTrackingId = String(req.body?.trackingId || '').trim().toUpperCase();
+  if (!orderDocId || !requestedTrackingId) {
+    return res.status(400).json({ success: false, message: 'Order document ID and tracking ID are required.' });
+  }
+
+  const orderRef = db.collection('orders').doc(orderDocId);
+  try {
+    const orderSnapshot = await orderRef.get();
+    if (!orderSnapshot.exists) return res.status(404).json({ success: false, message: 'RTO order was not found.' });
+    const order = orderSnapshot.data() || {};
+    const savedTrackingId = getAssignedTrackingId(order).toUpperCase();
+    if (!savedTrackingId || savedTrackingId !== requestedTrackingId) {
+      return res.status(409).json({ success: false, message: 'Scanned barcode does not match the tracking ID allocated to this order.' });
+    }
+
+    const claim = await db.runTransaction(async transaction => {
+      const fresh = await transaction.get(orderRef);
+      if (!fresh.exists) return { allowed: false, reason: 'Order no longer exists.' };
+      const current = fresh.data() || {};
+      const previous = current.rtoWhatsApp || {};
+      if (previous.status === 'SENT' && previous.trackingId === requestedTrackingId) {
+        return { allowed: false, alreadySent: true, reason: 'RTO message already sent for this barcode.' };
+      }
+      if (previous.status === 'SENDING' && previous.trackingId === requestedTrackingId) {
+        return { allowed: false, inProgress: true, reason: 'RTO message is already being sent for this barcode.' };
+      }
+      transaction.set(orderRef, {
+        rtoWhatsApp: {
+          ...previous, status: 'SENDING', trackingId: requestedTrackingId,
+          startedAt: FieldValue.serverTimestamp(), error: ''
+        }
+      }, { merge: true });
+      return { allowed: true };
+    });
+
+    if (!claim.allowed) {
+      if (claim.alreadySent) return res.json({ success: true, alreadySent: true, message: claim.reason });
+      return res.status(409).json({ success: false, message: claim.reason });
+    }
+
+    const phone = getWhatsAppOrderPhone(order);
+    const customerName = String(order.customerName || 'Customer').trim();
+    const productName = getExactWhatsAppProductName(order) || 'your product';
+    const orderId = String(order.shopifyOrderId || order.orderId || orderDocId).trim();
+    const supportPhone = String(process.env.ATWOK_SUPPORT_PHONE || '').trim();
+    const message =
+      `↩️ ATWOK – RETURNED PARCEL UPDATE\n\n` +
+      `Hello ${customerName}! 👋\n\n` +
+      `Your parcel for ${productName} (Order ${orderId}) has been returned to us by the delivery service.\n\n` +
+      `Would you like us to send the product again?\n\n` +
+      `Please reply with:\n` +
+      `1️⃣ YES, please resend my order.\n` +
+      `2️⃣ NO, I don't need it.\n\n` +
+      `Also, please tell us the reason you could not receive the parcel so we can help you better.\n\n` +
+      `Thank you,\nTeam ATWOK ❤️` +
+      (supportPhone ? `\nSupport: ${supportPhone}` : '');
+
+    const response = await axios.post(
+      `${WACRM_API_BASE_URL}/api/enviar-texto/${encodeURIComponent(WACRM_API_TOKEN)}`,
+      { phone, message },
+      { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 30000 }
+    );
+    if (response.data?.success !== true) throw new Error(response.data?.message || 'WhatsApp provider rejected the RTO message.');
+
+    await orderRef.set({
+      rtoWhatsApp: {
+        status: 'SENT', trackingId: requestedTrackingId, phone, message,
+        sentAt: FieldValue.serverTimestamp(), error: ''
+      }
+    }, { merge: true });
+    await saveWhatsAppAutomationLog('RTO', {
+      status: 'SENT', orderDocId, shopifyOrderId: order.shopifyOrderId || order.orderId || '',
+      customerName, phone, product: productName, trackingId: requestedTrackingId
+    });
+    return res.json({ success: true, alreadySent: false, message: 'RTO WhatsApp message sent successfully.' });
+  } catch (error) {
+    console.error('RTO WhatsApp send failed:', error?.response?.data || error?.message || error);
+    await orderRef.set({
+      rtoWhatsApp: {
+        status: error?.code === 'ECONNABORTED' ? 'UNKNOWN' : 'FAILED',
+        trackingId: requestedTrackingId, failedAt: FieldValue.serverTimestamp(),
+        error: error?.response?.data?.message || error?.message || 'RTO WhatsApp send failed.'
+      }
+    }, { merge: true }).catch(saveError => console.error('Could not save RTO send failure:', saveError?.message || saveError));
+    return res.status(error?.response?.status || 502).json({
+      success: false, message: error?.response?.data?.message || error?.message || 'Could not send RTO WhatsApp message.'
+    });
+  }
 });
 
 // ============================================================
