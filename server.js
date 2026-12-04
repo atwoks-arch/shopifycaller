@@ -103,11 +103,12 @@ async function saveOrUpdateOrder(newOrder) {
 
     return {
       success: true,
-      status: 'updated'
+      status: 'updated',
+      orderDocId: existingDocId
     };
   }
 
-  await ordersRef.add(newOrder);
+  const createdRef = await ordersRef.add(newOrder);
 
   console.log(
     `⚡ Duplicate Guard: Created new entry for ${newOrder.shopifyOrderId}`
@@ -115,7 +116,8 @@ async function saveOrUpdateOrder(newOrder) {
 
   return {
     success: true,
-    status: 'created'
+    status: 'created',
+    orderDocId: createdRef.id
   };
 }
 
@@ -284,7 +286,16 @@ app.post('/api/shopify-webhook', async (req, res) => {
       }
     };
 
-    await saveOrUpdateOrder(newOrder);
+    const saved = await saveOrUpdateOrder(newOrder);
+    if (saved.orderDocId) {
+      // The transaction inside this sender prevents duplicates. This also covers
+      // orders that were imported by manual sync just before the create webhook arrived.
+      setImmediate(() => {
+        sendAutomaticOrderConfirmation(saved.orderDocId).catch(error => {
+          console.error('Automatic Shopify order-confirmation task failed:', error?.message || error);
+        });
+      });
+    }
 
     console.log(`⚡ Shopify Webhook Success: ${newOrder.shopifyOrderId}`);
 
@@ -631,8 +642,16 @@ app.post('/api/shopify/sync-new-orders', requireShopifySyncSession, async (req, 
         if (!firebaseOrder.shopifyOrderId) continue;
         const result = await saveOrUpdateOrder(firebaseOrder);
         fetched += 1;
-        if (result.status === 'created') created += 1;
-        else updated += 1;
+        if (result.status === 'created') {
+          created += 1;
+          if (result.orderDocId) {
+            setImmediate(() => {
+              sendAutomaticOrderConfirmation(result.orderDocId).catch(error => {
+                console.error('Automatic Shopify sync confirmation task failed:', error?.message || error);
+              });
+            });
+          }
+        } else updated += 1;
       }
       pages += 1;
       cursor = connection.pageInfo?.endCursor || null;
@@ -993,12 +1012,110 @@ function buildWhatsAppConfirmationMessage(order, template, requestedOrderId = ''
     ? numericAmount.toLocaleString('en-IN', { maximumFractionDigits: 2 })
     : String(order.amount ?? order.price ?? '0');
   const orderId = String(order.shopifyOrderId || order.orderId || order.shopify_order_id || requestedOrderId || '').trim();
+  const paymentMode = String(order.paymentMode || (order.isPrepaid ? 'Prepaid' : 'COD')).trim();
+  const address = String(order.address || [
+    order.receiverAddress1, order.receiverAddress2, order.receiverCity,
+    order.receiverState, order.receiverPincode
+  ].filter(Boolean).join(', ')).trim();
 
   return String(template)
     .replace(/\{name\}/gi, customerName)
     .replace(/\{product\}/gi, productName)
     .replace(/\{price\}/gi, price)
-    .replace(/\{orderId\}/gi, orderId);
+    .replace(/\{orderId\}/gi, orderId)
+    .replace(/\{paymentMode\}/gi, paymentMode)
+    .replace(/\{address\}/gi, address);
+}
+
+const AUTO_ORDER_CONFIRMATION_TEMPLATE =
+  `📦 ATWOK – ORDER RECEIVED\n\n` +
+  `Hello {name}! 👋\n\n` +
+  `We have received your order.\n\n` +
+  `Product: {product}\n` +
+  `Order ID: {orderId}\n` +
+  `Order Amount: ₹{price}\n` +
+  `Payment Mode: {paymentMode}\n` +
+  `Delivery Address: {address}\n\n` +
+  `🚚 Your order is expected to be delivered within 2–3 days through India Post after dispatch.\n\n` +
+  `*PLEASE CONFIRM YOUR ORDER BY REPLYING YES*\n\n` +
+  `After your confirmation, we will prepare and dispatch your parcel. Your tracking ID will be shared after dispatch.\n\n` +
+  `Thank you for choosing ATWOK! ❤️`;
+
+async function sendAutomaticOrderConfirmation(orderDocId) {
+  const orderRef = db.collection('orders').doc(String(orderDocId));
+  let order = null;
+  let phone = '';
+  const claim = await db.runTransaction(async transaction => {
+    const fresh = await transaction.get(orderRef);
+    if (!fresh.exists) return { allowed: false, reason: 'Order not found.' };
+    const current = fresh.data() || {};
+    const previous = current.whatsappConfirmation || {};
+    if (previous.status === 'SENT' || previous.status === 'SENDING' || previous.status === 'UNKNOWN') {
+      return { allowed: false, reason: `Confirmation status is ${previous.status}.` };
+    }
+    if (getAssignedTrackingId(current)) {
+      return { allowed: false, reason: 'Tracking ID is already allocated.' };
+    }
+    const product = getExactWhatsAppProductName(current);
+    if (!product) return { allowed: false, reason: 'Product name is missing.' };
+    try {
+      phone = getWhatsAppOrderPhone(current);
+    } catch {
+      return { allowed: false, reason: 'Customer phone number is missing or invalid.' };
+    }
+    order = current;
+    transaction.set(orderRef, {
+      whatsappConfirmation: {
+        ...previous, status: 'SENDING', startedAt: FieldValue.serverTimestamp(),
+        source: 'SHOPIFY_NEW_ORDER_WEBHOOK', error: ''
+      }
+    }, { merge: true });
+    return { allowed: true, product };
+  });
+
+  if (!claim.allowed) {
+    console.log(`Automatic confirmation skipped for ${orderDocId}: ${claim.reason}`);
+    return { success: false, skipped: true, reason: claim.reason };
+  }
+
+  const message = buildWhatsAppConfirmationMessage(order, AUTO_ORDER_CONFIRMATION_TEMPLATE, order.shopifyOrderId || order.orderId || '');
+  try {
+    if (!WACRM_API_TOKEN) throw new Error('WhatsApp CRM token is missing.');
+    const response = await axios.post(
+      `${WACRM_API_BASE_URL}/api/enviar-texto/${encodeURIComponent(WACRM_API_TOKEN)}`,
+      { phone, message },
+      { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 30000 }
+    );
+    if (response.data?.success !== true) {
+      throw new Error(response.data?.message || 'WhatsApp provider rejected the confirmation message.');
+    }
+    await orderRef.set({
+      whatsappConfirmation: {
+        status: 'SENT', sentAt: FieldValue.serverTimestamp(),
+        lastSentPhone: phone, lastMessage: message, source: 'SHOPIFY_NEW_ORDER_WEBHOOK', error: ''
+      }
+    }, { merge: true });
+    await saveWhatsAppAutomationLog('ORDER_CONFIRMATION', {
+      status: 'SENT', orderDocId, shopifyOrderId: order.shopifyOrderId || order.orderId || '',
+      customerName: order.customerName || '', phone, product: claim.product
+    });
+    return { success: true };
+  } catch (error) {
+    const detail = error?.response?.data?.message || error.message || 'Automatic confirmation send failed.';
+    await orderRef.set({
+      whatsappConfirmation: {
+        status: error?.code === 'ECONNABORTED' ? 'UNKNOWN' : 'FAILED',
+        failedAt: FieldValue.serverTimestamp(), error: detail,
+        source: 'SHOPIFY_NEW_ORDER_WEBHOOK'
+      }
+    }, { merge: true }).catch(saveError => console.error('Could not save automatic confirmation failure:', saveError?.message || saveError));
+    await saveWhatsAppAutomationLog('ORDER_CONFIRMATION', {
+      status: 'FAILED', orderDocId, shopifyOrderId: order.shopifyOrderId || order.orderId || '',
+      customerName: order.customerName || '', phone, product: claim.product, error: detail
+    });
+    console.error(`Automatic confirmation failed for ${orderDocId}:`, detail);
+    return { success: false, error: detail };
+  }
 }
 
 const WHATSAPP_BULK_SEND_DELAY_MS = 30 * 1000;
@@ -1321,6 +1438,161 @@ app.post('/api/whatsapp/orders/send-bulk', requireWhatsAppHubSession, async (req
 // AUTOMATION: UNALLOCATED ORDERS, REPORTS & HOLD NOTIFICATIONS
 // ============================================================
 
+// Aggregated counts for the Automation Centre overview; no order documents are downloaded.
+app.get('/api/whatsapp/automation/overview', requireWhatsAppHubSession, async (req, res) => {
+  try {
+    const ordersRef = db.collection('orders');
+    const count = async queryRef => {
+      const snapshot = await queryRef.count().get();
+      return Number(snapshot.data()?.count || 0);
+    };
+    const [totalOrders, confirmationSent, followupSent, dispatchSent, rtoSent, holdSent] = await Promise.all([
+      count(ordersRef),
+      count(ordersRef.where('whatsappConfirmation.status', '==', 'SENT')),
+      count(ordersRef.where('whatsappFollowUp.status', '==', 'SENT')),
+      count(ordersRef.where('trackingWhatsApp.status', '==', 'SENT')),
+      count(ordersRef.where('rtoWhatsApp.status', '==', 'SENT')),
+      count(db.collection('whatsappHoldEvents').where('status', '==', 'SENT'))
+    ]);
+    return res.json({
+      success: true,
+      counts: { backendOrders: totalOrders, confirmationSent, followupSent, dispatchSent, rtoSent, holdSent }
+    });
+  } catch (error) {
+    console.error('Automation overview counts failed:', error?.message || error);
+    return res.status(500).json({ success: false, message: 'Could not load automation totals.' });
+  }
+});
+
+// Recent order confirmation status. Bounded to the latest 100 orders.
+app.get('/api/whatsapp/automation/confirmation-status', requireWhatsAppHubSession, async (req, res) => {
+  try {
+    const snapshot = await db.collection('orders').orderBy('createdAt', 'desc').limit(100).get();
+    const orders = snapshot.docs.map(orderDoc => {
+      const data = orderDoc.data() || {};
+      return {
+        id: orderDoc.id,
+        shopifyOrderId: String(data.shopifyOrderId || data.orderId || data.shopify_order_id || orderDoc.id),
+        customerName: data.customerName || data.customer_name || '',
+        phone: data.phone || data.mobile || data.customerPhone || '',
+        product: getExactWhatsAppProductName(data),
+        amount: data.amount ?? data.price ?? data.sellingPrice ?? data.totalPrice ?? '',
+        paymentMode: data.paymentMode || '',
+        createdAt: data.createdAt || data.created_at || null,
+        confirmationStatus: data.whatsappConfirmation?.status || 'NOT SENT',
+        confirmationError: data.whatsappConfirmation?.error || ''
+      };
+    });
+    return res.json({ success: true, orders });
+  } catch (error) {
+    console.error('Confirmation status lookup failed:', error?.message || error);
+    return res.status(500).json({ success: false, message: 'Could not load recent confirmation statuses.' });
+  }
+});
+
+async function processWhatsAppFollowUpQueue(jobId, orderDocIds, template) {
+  const job = whatsappJobs.get(jobId);
+  if (!job) return;
+  let attemptedProviderSend = false;
+  const recordResult = entry => {
+    job.results.push(entry);
+    if (entry.status === 'SENT') job.sent += 1;
+    else if (entry.status === 'SKIPPED') job.skipped += 1;
+    else job.failed += 1;
+    job.completed += 1;
+    job.remaining = Math.max(0, job.total - job.completed);
+    void saveWhatsAppAutomationLog('FOLLOW_UP', entry);
+  };
+
+  for (const orderDocId of orderDocIds) {
+    const orderRef = db.collection('orders').doc(orderDocId);
+    let order = null;
+    let phone = '';
+    let product = '';
+    try {
+      const claim = await db.runTransaction(async transaction => {
+        const fresh = await transaction.get(orderRef);
+        if (!fresh.exists) return { allowed: false, reason: 'Order not found.' };
+        const current = fresh.data() || {};
+        if (getAssignedTrackingId(current)) {
+          return { allowed: false, skipped: true, reason: 'Tracking ID has already been allocated; follow-up is no longer needed.' };
+        }
+        const previous = current.whatsappFollowUp || {};
+        if (previous.status === 'SENT') return { allowed: false, skipped: true, reason: 'Follow-up message already sent.' };
+        if (previous.status === 'SENDING') return { allowed: false, skipped: true, reason: 'Follow-up message is already being sent.' };
+        product = getExactWhatsAppProductName(current);
+        if (!product) return { allowed: false, reason: 'Product name is missing.' };
+        try { phone = getWhatsAppOrderPhone(current); }
+        catch { return { allowed: false, reason: 'Customer phone number is missing or invalid.' }; }
+        order = current;
+        transaction.set(orderRef, {
+          whatsappFollowUp: { ...previous, status: 'SENDING', startedAt: FieldValue.serverTimestamp(), error: '' }
+        }, { merge: true });
+        return { allowed: true };
+      });
+
+      if (!claim.allowed) {
+        recordResult({
+          orderDocId, shopifyOrderId: order?.shopifyOrderId || '',
+          status: claim.skipped ? 'SKIPPED' : 'FAILED', error: claim.reason || 'Follow-up could not be claimed.'
+        });
+        continue;
+      }
+
+      if (attemptedProviderSend) await waitForWhatsAppSendSlot(WHATSAPP_BULK_SEND_DELAY_MS);
+      const message = buildWhatsAppConfirmationMessage(order, template, order.shopifyOrderId || order.orderId || '');
+      attemptedProviderSend = true;
+      const response = await axios.post(
+        `${WACRM_API_BASE_URL}/api/enviar-texto/${encodeURIComponent(WACRM_API_TOKEN)}`,
+        { phone, message },
+        { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 30000 }
+      );
+      if (response.data?.success !== true) throw new Error(response.data?.message || 'WhatsApp provider rejected the follow-up message.');
+
+      await orderRef.set({
+        whatsappFollowUp: { status: 'SENT', sentAt: FieldValue.serverTimestamp(), lastSentPhone: phone, lastMessage: message, error: '' }
+      }, { merge: true });
+      recordResult({
+        orderDocId, shopifyOrderId: order.shopifyOrderId || order.orderId || '',
+        status: 'SENT', customerName: order.customerName || '', phone, product
+      });
+    } catch (error) {
+      const detail = error?.response?.data?.message || error?.message || 'Follow-up send failed.';
+      await orderRef.set({
+        whatsappFollowUp: { status: error?.code === 'ECONNABORTED' ? 'UNKNOWN' : 'FAILED', failedAt: FieldValue.serverTimestamp(), error: detail }
+      }, { merge: true }).catch(saveError => console.error('Could not save follow-up failure:', saveError?.message || saveError));
+      recordResult({
+        orderDocId, shopifyOrderId: order?.shopifyOrderId || '',
+        status: 'FAILED', customerName: order?.customerName || '', phone, product, error: detail
+      });
+    }
+  }
+  job.status = 'COMPLETED';
+  job.finishedAt = Date.now();
+}
+
+app.post('/api/whatsapp/automation/followup/send', requireWhatsAppHubSession, async (req, res) => {
+  const rawIds = req.body?.orderDocIds;
+  const template = String(req.body?.template || '').trim();
+  if (!Array.isArray(rawIds) || rawIds.length === 0) {
+    return res.status(400).json({ success: false, message: 'Select at least one unallocated order.' });
+  }
+  if (rawIds.length > 50) {
+    return res.status(400).json({ success: false, message: 'A maximum of 50 follow-up messages can be sent in one batch.' });
+  }
+  if (!template) return res.status(400).json({ success: false, message: 'Follow-up message template is required.' });
+  const orderDocIds = [...new Set(rawIds.map(value => String(value || '').trim()).filter(Boolean))];
+  if (!orderDocIds.length) return res.status(400).json({ success: false, message: 'No valid order document IDs were provided.' });
+
+  const jobId = createWhatsAppJob('missed-call-follow-up', orderDocIds.length);
+  processWhatsAppFollowUpQueue(jobId, orderDocIds, template).catch(error => {
+    console.error('Follow-up queue failed:', error?.message || error);
+    const job = whatsappJobs.get(jobId);
+    if (job) { job.status = 'FAILED'; job.error = error.message || 'Follow-up queue failed.'; job.finishedAt = Date.now(); }
+  });
+  return res.status(202).json({ success: true, queued: true, jobId, total: orderDocIds.length, delayBetweenMessagesMs: WHATSAPP_BULK_SEND_DELAY_MS });
+});
+
 app.get('/api/whatsapp/automation/unallocated', requireWhatsAppHubSession, async (req, res) => {
   try {
     // Query only orders explicitly marked as not yet booked. The limit keeps
@@ -1346,7 +1618,8 @@ app.get('/api/whatsapp/automation/unallocated', requireWhatsAppHubSession, async
           amount: data.amount ?? data.price ?? data.sellingPrice ?? data.totalPrice ?? '',
           paymentMode: data.paymentMode || '',
           createdAt: data.createdAt || data.created_at || null,
-          confirmationStatus: data.whatsappConfirmation?.status || 'PENDING'
+          confirmationStatus: data.whatsappConfirmation?.status || 'PENDING',
+          followupStatus: data.whatsappFollowUp?.status || 'READY'
         };
       })
       .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
@@ -1380,48 +1653,80 @@ app.post('/api/whatsapp/hold/send', requireWhatsAppHubSession, async (req, res) 
   if (!eventId || !order.phone) {
     return res.status(400).json({ success: false, message: 'Hold event ID and customer phone are required.' });
   }
+
+  const trackingId = String(order.trackingId || getAssignedTrackingId(order) || '').trim().toUpperCase();
+  if (!trackingId) {
+    return res.status(400).json({ success: false, message: 'A tracking ID is required before sending a Hold notification.' });
+  }
+
   const eventRef = db.collection('whatsappHoldEvents').doc(crypto.createHash('sha256').update(eventId).digest('hex'));
   try {
-    const existing = await eventRef.get();
-    if (existing.exists && existing.data()?.status === 'SENT') {
-      return res.json({ success: true, alreadySent: true, message: 'Hold notification already sent.' });
+    const claim = await db.runTransaction(async transaction => {
+      const existing = await transaction.get(eventRef);
+      const previous = existing.exists ? (existing.data() || {}) : {};
+      if (previous.status === 'SENT') return { allowed: false, alreadySent: true };
+      if (previous.status === 'SENDING') return { allowed: false, inProgress: true };
+      transaction.set(eventRef, {
+        eventId, status: 'SENDING', startedAt: FieldValue.serverTimestamp(),
+        orderDocId: String(order.id || ''), trackingId
+      }, { merge: true });
+      return { allowed: true };
+    });
+
+    if (!claim.allowed) {
+      if (claim.alreadySent) return res.json({ success: true, alreadySent: true, message: 'Hold notification already sent.' });
+      return res.status(409).json({ success: false, message: 'This Hold notification is already being sent.' });
     }
+
     const phone = getWhatsAppOrderPhone(order);
     const customerName = String(order.customerName || 'Customer').trim();
     const product = getExactWhatsAppProductName(order) || 'your order';
     const amount = formatTrackingAmount(order.amount ?? order.revenue ?? order.price ?? '');
     const paymentMode = String(order.paymentMode || (order.isPrepaid ? 'Prepaid' : 'COD')).trim();
+    const address = String(order.address || [
+      order.receiverAddress1, order.receiverAddress2, order.receiverCity,
+      order.receiverState, order.receiverPincode
+    ].filter(Boolean).join(', ')).trim();
     const postOffice = String(order.postOffice || order.deliveryPostOffice || order.holdPostOffice || '').trim();
+    const trackingLink = `https://speedpost.live/track?n=${encodeURIComponent(trackingId)}`;
     const message =
       `📦 ATWOK – PARCEL ON HOLD\n\n` +
       `Hello ${customerName}! 👋\n\n` +
-      `Your parcel is currently on hold at the India Post delivery office. Please collect it as soon as possible.\n\n` +
+      `Your parcel is currently on hold at the India Post delivery office.\n\n` +
       `Product: ${product}\n` +
+      `Order ID: ${String(order.orderId || order.shopifyOrderId || '')}\n` +
+      `Tracking ID: ${trackingId}\n` +
       `Amount: ₹${amount}\n` +
       `Payment Mode: ${paymentMode}\n` +
+      (address ? `Delivery Address: ${address}\n` : '') +
       (postOffice ? `Post Office: ${postOffice}\n` : '') +
-      `\nPlease contact your local post office and collect your parcel.\n\n` +
-      `Thank you,\nTeam ATWOK`;
-    await eventRef.set({ eventId, status: 'SENDING', startedAt: FieldValue.serverTimestamp() }, { merge: true });
+      `\nYou can track your parcel using this tracking link to check its latest post office location:\n${trackingLink}\n\n` +
+      `Please contact or visit the post office to collect your parcel.\n\n` +
+      `Thank you,\nTeam ATWOK ❤️`;
+
     const response = await axios.post(
       `${WACRM_API_BASE_URL}/api/enviar-texto/${encodeURIComponent(WACRM_API_TOKEN)}`,
       { phone, message },
       { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 30000 }
     );
-    if (response.data?.success !== true) throw new Error(response.data?.message || 'WhatsApp provider rejected the message.');
-    await eventRef.set({ status: 'SENT', phone, message, sentAt: FieldValue.serverTimestamp(), error: '' }, { merge: true });
+    if (response.data?.success !== true) throw new Error(response.data?.message || 'WhatsApp provider rejected the Hold message.');
+
+    await eventRef.set({
+      status: 'SENT', phone, message, trackingId,
+      sentAt: FieldValue.serverTimestamp(), error: ''
+    }, { merge: true });
     await saveWhatsAppAutomationLog('HOLD', {
       status: 'SENT', orderDocId: String(order.id || ''), shopifyOrderId: String(order.orderId || ''),
-      customerName, phone, product
+      customerName, phone, product, trackingId
     });
     return res.json({ success: true, message: 'Hold notification sent.' });
   } catch (error) {
     const detail = error?.response?.data?.message || error.message || 'Hold notification failed.';
-    await eventRef.set({ status: 'FAILED', error: detail, failedAt: FieldValue.serverTimestamp() }, { merge: true }).catch(() => {});
+    await eventRef.set({ status: error?.code === 'ECONNABORTED' ? 'UNKNOWN' : 'FAILED', error: detail, failedAt: FieldValue.serverTimestamp() }, { merge: true }).catch(() => {});
     await saveWhatsAppAutomationLog('HOLD', {
       status: 'FAILED', orderDocId: String(order.id || ''), shopifyOrderId: String(order.orderId || ''),
       customerName: String(order.customerName || ''), phone: String(order.phone || ''),
-      product: getExactWhatsAppProductName(order), error: detail
+      product: getExactWhatsAppProductName(order), trackingId, error: detail
     });
     return res.status(502).json({ success: false, message: detail });
   }
