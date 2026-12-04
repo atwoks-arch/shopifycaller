@@ -32,7 +32,7 @@ app.use(express.json({
 }));
 
 // Deployment diagnostic: open /api/health to confirm which backend build is live.
-const ATWOK_API_BUILD = 'atwok-automation-scanning-dispatch-rto-2026-12-02-v1';
+const ATWOK_API_BUILD = 'atwok-firestore-read-optimizations-2026-12-04-v1';
 app.get('/api/health', (req, res) => {
   res.status(200).json({
     success: true,
@@ -65,6 +65,7 @@ async function saveOrUpdateOrder(newOrder) {
 
   const snapshot = await ordersRef
     .where('shopifyOrderId', '==', newOrder.shopifyOrderId)
+    .limit(1)
     .get();
 
   if (!snapshot.empty) {
@@ -561,7 +562,7 @@ function shopifyGraphqlOrderToFirebaseOrder(order) {
   const financial = String(order.displayFinancialStatus || '').toUpperCase();
   const gatewayText = (order.paymentGatewayNames || []).join(' ').toLowerCase();
   const paymentMode = ['PAID', 'PARTIALLY_PAID'].includes(financial) ? 'Prepaid'
-    : (/cash on delivery|\\bcod\\b|collect on delivery/.test(gatewayText) ? 'COD'
+    : (/cash on delivery|\bcod\b|collect on delivery/.test(gatewayText) ? 'COD'
     : (['PENDING', 'AUTHORIZED', 'UNPAID'].includes(financial) ? 'Unpaid' : 'Unknown'));
   const customerName = `${shipping.firstName || ''} ${shipping.lastName || ''}`.trim()
     || `${order.customer?.firstName || ''} ${order.customer?.lastName || ''}`.trim()
@@ -1351,11 +1352,13 @@ app.get('/api/whatsapp/automation/reports', requireWhatsAppHubSession, async (re
   try {
     const requestedDate = String(req.query.date || '').trim();
     const requestedType = String(req.query.type || '').trim().toUpperCase();
-    let queryRef = db.collection('whatsappAutomationLogs').orderBy('createdAt', 'desc').limit(500);
+    let queryRef = db.collection('whatsappAutomationLogs');
+    if (requestedDate) queryRef = queryRef.where('dateKey', '==', requestedDate);
+    if (requestedType) queryRef = queryRef.where('type', '==', requestedType);
+    queryRef = queryRef.orderBy('createdAt', 'desc').limit(100);
     const snapshot = await queryRef.get();
-    const reports = snapshot.docs.map(item => ({ id: item.id, ...item.data() }))
-      .filter(item => (!requestedDate || item.dateKey === requestedDate) && (!requestedType || item.type === requestedType));
-    return res.json({ success: true, reports });
+    const reports = snapshot.docs.map(item => ({ id: item.id, ...item.data() }));
+    return res.json({ success: true, reports, hasMore: reports.length === 100 });
   } catch (error) {
     console.error('WhatsApp automation reports failed:', error?.message || error);
     return res.status(500).json({ success: false, message: 'Could not load automation reports.' });
@@ -1507,63 +1510,26 @@ async function processTrackingWhatsAppQueue(jobId, orderDocIds) {
 
     try {
       orderRef = db.collection('orders').doc(orderDocId);
-      const orderSnapshot = await orderRef.get();
 
-      if (!orderSnapshot.exists) {
-        recordResult({
-          orderDocId,
-          status: 'FAILED',
-          error: 'Order not found in the backend Firestore orders collection.'
-        });
-        continue;
-      }
-
-      const order = orderSnapshot.data() || {};
-      trackingId = getAssignedTrackingId(order);
-
-      if (!trackingId) {
-        recordResult({
-          orderDocId,
-          status: 'FAILED',
-          error: 'Tracking ID is missing. No WhatsApp message was sent.'
-        });
-        continue;
-      }
-
-      const productName = getExactWhatsAppProductName(order);
-      if (!productName) {
-        recordResult({
-          orderDocId,
-          trackingId,
-          status: 'FAILED',
-          error: 'Product name is missing. No WhatsApp message was sent.'
-        });
-        continue;
-      }
-
-      let phone;
-      try {
-        phone = getWhatsAppOrderPhone(order);
-      } catch {
-        recordResult({
-          orderDocId,
-          trackingId,
-          status: 'FAILED',
-          error: 'Customer phone number is missing or invalid.'
-        });
-        continue;
-      }
-
+      // One transactional read validates the current order and claims the send.
+      // This avoids a separate orderRef.get() immediately before transaction.get().
       const claim = await db.runTransaction(async transaction => {
         const freshSnapshot = await transaction.get(orderRef);
-        if (!freshSnapshot.exists) return { allowed: false, reason: 'Order not found.' };
+        if (!freshSnapshot.exists) return { allowed: false, reason: 'Order not found in the backend Firestore orders collection.' };
 
         const freshOrder = freshSnapshot.data() || {};
         const freshTrackingId = getAssignedTrackingId(freshOrder);
-        if (freshTrackingId !== trackingId) {
-          return { allowed: false, reason: 'Tracking ID changed while preparing the message.' };
+        if (!freshTrackingId) return { allowed: false, reason: 'Tracking ID is missing. No WhatsApp message was sent.' };
+        const freshProductName = getExactWhatsAppProductName(freshOrder);
+        if (!freshProductName) return { allowed: false, reason: 'Product name is missing. No WhatsApp message was sent.' };
+        let freshPhone;
+        try {
+          freshPhone = getWhatsAppOrderPhone(freshOrder);
+        } catch {
+          return { allowed: false, reason: 'Customer phone number is missing or invalid.' };
         }
 
+        trackingId = freshTrackingId;
         const previous = freshOrder.trackingWhatsApp || {};
         if (previous.lastSentTrackingId === trackingId && previous.status === 'SENT') {
           return { allowed: false, reason: 'Already sent for this tracking ID.', alreadySent: true };
@@ -1582,7 +1548,7 @@ async function processTrackingWhatsAppQueue(jobId, orderDocIds) {
           }
         }, { merge: true });
 
-        return { allowed: true };
+        return { allowed: true, order: freshOrder, phone: freshPhone, productName: freshProductName };
       });
 
       if (!claim.allowed) {
@@ -1594,6 +1560,10 @@ async function processTrackingWhatsAppQueue(jobId, orderDocIds) {
         });
         continue;
       }
+
+      const order = claim.order;
+      const phone = claim.phone;
+      const productName = claim.productName;
 
       if (attemptedProviderSend) {
         await waitForWhatsAppSendSlot(WHATSAPP_BULK_SEND_DELAY_MS);
@@ -1730,18 +1700,20 @@ app.post('/api/whatsapp/rto/send', requireWhatsAppHubSession, async (req, res) =
 
   const orderRef = db.collection('orders').doc(orderDocId);
   try {
-    const orderSnapshot = await orderRef.get();
-    if (!orderSnapshot.exists) return res.status(404).json({ success: false, message: 'RTO order was not found.' });
-    const order = orderSnapshot.data() || {};
-    const savedTrackingId = getAssignedTrackingId(order).toUpperCase();
-    if (!savedTrackingId || savedTrackingId !== requestedTrackingId) {
-      return res.status(409).json({ success: false, message: 'Scanned barcode does not match the tracking ID allocated to this order.' });
-    }
-
     const claim = await db.runTransaction(async transaction => {
       const fresh = await transaction.get(orderRef);
-      if (!fresh.exists) return { allowed: false, reason: 'Order no longer exists.' };
+      if (!fresh.exists) return { allowed: false, reason: 'RTO order was not found.', notFound: true };
       const current = fresh.data() || {};
+      const savedTrackingId = getAssignedTrackingId(current).toUpperCase();
+      if (!savedTrackingId || savedTrackingId !== requestedTrackingId) {
+        return { allowed: false, reason: 'Scanned barcode does not match the tracking ID allocated to this order.', mismatch: true };
+      }
+      let phone;
+      try {
+        phone = getWhatsAppOrderPhone(current);
+      } catch {
+        return { allowed: false, reason: 'Customer phone number is missing or invalid.', invalidPhone: true };
+      }
       const previous = current.rtoWhatsApp || {};
       if (previous.status === 'SENT' && previous.trackingId === requestedTrackingId) {
         return { allowed: false, alreadySent: true, reason: 'RTO message already sent for this barcode.' };
@@ -1755,15 +1727,17 @@ app.post('/api/whatsapp/rto/send', requireWhatsAppHubSession, async (req, res) =
           startedAt: FieldValue.serverTimestamp(), error: ''
         }
       }, { merge: true });
-      return { allowed: true };
+      return { allowed: true, order: current, phone };
     });
 
     if (!claim.allowed) {
       if (claim.alreadySent) return res.json({ success: true, alreadySent: true, message: claim.reason });
+      if (claim.notFound) return res.status(404).json({ success: false, message: claim.reason });
       return res.status(409).json({ success: false, message: claim.reason });
     }
 
-    const phone = getWhatsAppOrderPhone(order);
+    const order = claim.order;
+    const phone = claim.phone;
     const customerName = String(order.customerName || 'Customer').trim();
     const productName = getExactWhatsAppProductName(order) || 'your product';
     const orderId = String(order.shopifyOrderId || order.orderId || orderDocId).trim();
