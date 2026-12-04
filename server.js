@@ -32,7 +32,7 @@ app.use(express.json({
 }));
 
 // Deployment diagnostic: open /api/health to confirm which backend build is live.
-const ATWOK_API_BUILD = 'atwok-firestore-read-optimizations-2026-12-04-v1';
+const ATWOK_API_BUILD = 'atwok-automation-7day-followup-hold-2026-12-04-v2';
 app.get('/api/health', (req, res) => {
   res.status(200).json({
     success: true,
@@ -1438,24 +1438,35 @@ app.post('/api/whatsapp/orders/send-bulk', requireWhatsAppHubSession, async (req
 // AUTOMATION: UNALLOCATED ORDERS, REPORTS & HOLD NOTIFICATIONS
 // ============================================================
 
+// Rolling 7-day window shared by the Automation Centre endpoints.
+function getAutomationWindow() {
+  const end = new Date();
+  const start = new Date(end.getTime() - 7 * 24 * 60 * 60 * 1000);
+  return { start, end, startIso: start.toISOString(), endIso: end.toISOString() };
+}
+
 // Aggregated counts for the Automation Centre overview; no order documents are downloaded.
+// Order counts use createdAt; WhatsApp counts use each message/event's own sent timestamp.
 app.get('/api/whatsapp/automation/overview', requireWhatsAppHubSession, async (req, res) => {
   try {
     const ordersRef = db.collection('orders');
+    const { start, startIso, endIso } = getAutomationWindow();
     const count = async queryRef => {
       const snapshot = await queryRef.count().get();
       return Number(snapshot.data()?.count || 0);
     };
+    const recentOrders = ordersRef.where('createdAt', '>=', startIso).where('createdAt', '<=', endIso);
     const [totalOrders, confirmationSent, followupSent, dispatchSent, rtoSent, holdSent] = await Promise.all([
-      count(ordersRef),
-      count(ordersRef.where('whatsappConfirmation.status', '==', 'SENT')),
-      count(ordersRef.where('whatsappFollowUp.status', '==', 'SENT')),
-      count(ordersRef.where('trackingWhatsApp.status', '==', 'SENT')),
-      count(ordersRef.where('rtoWhatsApp.status', '==', 'SENT')),
-      count(db.collection('whatsappHoldEvents').where('status', '==', 'SENT'))
+      count(recentOrders),
+      count(ordersRef.where('whatsappConfirmation.status', '==', 'SENT').where('whatsappConfirmation.lastSentAt', '>=', start)),
+      count(ordersRef.where('whatsappFollowUp.status', '==', 'SENT').where('whatsappFollowUp.sentAt', '>=', start)),
+      count(ordersRef.where('trackingWhatsApp.status', '==', 'SENT').where('trackingWhatsApp.lastSentAt', '>=', start)),
+      count(ordersRef.where('rtoWhatsApp.status', '==', 'SENT').where('rtoWhatsApp.sentAt', '>=', start)),
+      count(db.collection('whatsappHoldEvents').where('status', '==', 'SENT').where('sentAt', '>=', start))
     ]);
     return res.json({
       success: true,
+      window: { start: startIso, end: endIso },
       counts: { backendOrders: totalOrders, confirmationSent, followupSent, dispatchSent, rtoSent, holdSent }
     });
   } catch (error) {
@@ -1464,10 +1475,16 @@ app.get('/api/whatsapp/automation/overview', requireWhatsAppHubSession, async (r
   }
 });
 
-// Recent order confirmation status. Bounded to the latest 100 orders.
+// Recent order confirmation status, restricted to orders created in the rolling last 7 days.
 app.get('/api/whatsapp/automation/confirmation-status', requireWhatsAppHubSession, async (req, res) => {
   try {
-    const snapshot = await db.collection('orders').orderBy('createdAt', 'desc').limit(100).get();
+    const { startIso, endIso } = getAutomationWindow();
+    const snapshot = await db.collection('orders')
+      .where('createdAt', '>=', startIso)
+      .where('createdAt', '<=', endIso)
+      .orderBy('createdAt', 'desc')
+      .limit(100)
+      .get();
     const orders = snapshot.docs.map(orderDoc => {
       const data = orderDoc.data() || {};
       return {
@@ -1595,34 +1612,29 @@ app.post('/api/whatsapp/automation/followup/send', requireWhatsAppHubSession, as
 
 app.get('/api/whatsapp/automation/unallocated', requireWhatsAppHubSession, async (req, res) => {
   try {
-    // Query only orders explicitly marked as not yet booked. The limit keeps
-    // this endpoint bounded; legacy orders without indiaPost.status must be
-    // backfilled to NOT_BOOKED before they can appear in this view.
+    // Display the newest 200 orders regardless of barcode allocation state.
+    // The follow-up queue re-reads each selected order transactionally and
+    // skips it if a tracking ID has since been allocated.
     const snapshot = await db.collection('orders')
-      .where('indiaPost.status', '==', 'NOT_BOOKED')
+      .orderBy('createdAt', 'desc')
       .limit(200)
       .get();
 
-    const orders = snapshot.docs
-      // Keep the existing defensive check because older/inconsistent records
-      // may have a tracking number even while their status says NOT_BOOKED.
-      .filter(orderDoc => !getAssignedTrackingId(orderDoc.data() || {}))
-      .map(orderDoc => {
-        const data = orderDoc.data() || {};
-        return {
-          id: orderDoc.id,
-          shopifyOrderId: String(data.shopifyOrderId || data.orderId || data.shopify_order_id || orderDoc.id),
-          customerName: data.customerName || data.customer_name || '',
-          phone: data.phone || data.mobile || data.customerPhone || '',
-          product: getExactWhatsAppProductName(data),
-          amount: data.amount ?? data.price ?? data.sellingPrice ?? data.totalPrice ?? '',
-          paymentMode: data.paymentMode || '',
-          createdAt: data.createdAt || data.created_at || null,
-          confirmationStatus: data.whatsappConfirmation?.status || 'PENDING',
-          followupStatus: data.whatsappFollowUp?.status || 'READY'
-        };
-      })
-      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    const orders = snapshot.docs.map(orderDoc => {
+      const data = orderDoc.data() || {};
+      return {
+        id: orderDoc.id,
+        shopifyOrderId: String(data.shopifyOrderId || data.orderId || data.shopify_order_id || orderDoc.id),
+        customerName: data.customerName || data.customer_name || '',
+        phone: data.phone || data.mobile || data.customerPhone || '',
+        product: getExactWhatsAppProductName(data),
+        amount: data.amount ?? data.price ?? data.sellingPrice ?? data.totalPrice ?? '',
+        paymentMode: data.paymentMode || '',
+        createdAt: data.createdAt || data.created_at || null,
+        confirmationStatus: data.whatsappConfirmation?.status || 'PENDING',
+        followupStatus: data.whatsappFollowUp?.status || 'READY'
+      };
+    });
     return res.json({ success: true, orders, limit: 200, hasMore: snapshot.size === 200 });
   } catch (error) {
     console.error('Unallocated WhatsApp orders lookup failed:', error?.message || error);
@@ -1634,7 +1646,8 @@ app.get('/api/whatsapp/automation/reports', requireWhatsAppHubSession, async (re
   try {
     const requestedDate = String(req.query.date || '').trim();
     const requestedType = String(req.query.type || '').trim().toUpperCase();
-    let queryRef = db.collection('whatsappAutomationLogs');
+    const { start } = getAutomationWindow();
+    let queryRef = db.collection('whatsappAutomationLogs').where('createdAt', '>=', start);
     if (requestedDate) queryRef = queryRef.where('dateKey', '==', requestedDate);
     if (requestedType) queryRef = queryRef.where('type', '==', requestedType);
     queryRef = queryRef.orderBy('createdAt', 'desc').limit(100);
