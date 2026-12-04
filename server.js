@@ -1323,8 +1323,17 @@ app.post('/api/whatsapp/orders/send-bulk', requireWhatsAppHubSession, async (req
 
 app.get('/api/whatsapp/automation/unallocated', requireWhatsAppHubSession, async (req, res) => {
   try {
-    const snapshot = await db.collection('orders').get();
+    // Query only orders explicitly marked as not yet booked. The limit keeps
+    // this endpoint bounded; legacy orders without indiaPost.status must be
+    // backfilled to NOT_BOOKED before they can appear in this view.
+    const snapshot = await db.collection('orders')
+      .where('indiaPost.status', '==', 'NOT_BOOKED')
+      .limit(200)
+      .get();
+
     const orders = snapshot.docs
+      // Keep the existing defensive check because older/inconsistent records
+      // may have a tracking number even while their status says NOT_BOOKED.
       .filter(orderDoc => !getAssignedTrackingId(orderDoc.data() || {}))
       .map(orderDoc => {
         const data = orderDoc.data() || {};
@@ -1341,7 +1350,7 @@ app.get('/api/whatsapp/automation/unallocated', requireWhatsAppHubSession, async
         };
       })
       .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
-    return res.json({ success: true, orders });
+    return res.json({ success: true, orders, limit: 200, hasMore: snapshot.size === 200 });
   } catch (error) {
     console.error('Unallocated WhatsApp orders lookup failed:', error?.message || error);
     return res.status(500).json({ success: false, message: 'Could not load unallocated orders.' });
