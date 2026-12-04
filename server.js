@@ -1247,11 +1247,13 @@ app.post('/api/whatsapp/orders/lookup', requireWhatsAppHubSession, async (req, r
   }
 });
 
-async function processWhatsAppBulkConfirmationQueue(jobId, orderDocIds, template) {
+async function processWhatsAppBulkConfirmationQueue(jobId, orderIds, template) {
   const job = whatsappJobs.get(jobId);
   if (!job) return;
 
+  const resolvedDocs = await resolveOrdersByShopifyIds(orderIds);
   let attemptedProviderSend = false;
+
   const recordResult = entry => {
     job.results.push(entry);
     if (entry.status === 'SENT') job.sent += 1;
@@ -1262,28 +1264,25 @@ async function processWhatsAppBulkConfirmationQueue(jobId, orderDocIds, template
     void saveWhatsAppAutomationLog('ORDER_CONFIRMATION', entry);
   };
 
-  // Each queue item is a Firestore document ID. A shared phone number must
-  // never merge, suppress, or deduplicate two different customer orders.
-  for (const orderDocId of orderDocIds) {
-    const orderRef = db.collection('orders').doc(String(orderDocId));
+  for (const requestedId of orderIds) {
     try {
-      const orderSnapshot = await orderRef.get();
-      if (!orderSnapshot.exists) {
-        recordResult({ orderDocId, status: 'FAILED', error: 'Order not found in Firestore.' });
+      const orderDoc = resolvedDocs.get(requestedId);
+      if (!orderDoc) {
+        recordResult({ shopifyOrderId: requestedId, status: 'FAILED', error: 'Order not found in Firestore.' });
         continue;
       }
 
-      const order = orderSnapshot.data() || {};
-      const shopifyOrderId = String(order.shopifyOrderId || order.orderId || order.shopify_order_id || orderDocId).trim();
+      const order = orderDoc.data() || {};
       if (getAssignedTrackingId(order)) {
-        recordResult({ shopifyOrderId, orderDocId, status: 'SKIPPED', error: 'Barcode already allocated; confirmation message is not needed.' });
+        recordResult({ shopifyOrderId: requestedId, orderDocId: orderDoc.id, status: 'SKIPPED', error: 'Barcode already allocated; confirmation message is not needed.' });
         continue;
       }
       const productName = getExactWhatsAppProductName(order);
       if (!productName) {
-        console.error(`WhatsApp send blocked: no real product title found for ${shopifyOrderId}. Document: ${orderDocId}`);
+        console.error(`WhatsApp send blocked: no real product title found for ${requestedId}. Document: ${orderDoc.id}`);
         recordResult({
-          shopifyOrderId, orderDocId, status: 'FAILED',
+          shopifyOrderId: requestedId,
+          status: 'FAILED',
           error: 'Product name is missing in the selected Firestore order. No message was sent.'
         });
         continue;
@@ -1293,62 +1292,88 @@ async function processWhatsAppBulkConfirmationQueue(jobId, orderDocIds, template
       try {
         phone = getWhatsAppOrderPhone(order);
       } catch {
-        recordResult({ shopifyOrderId, orderDocId, status: 'FAILED', error: 'Missing or invalid customer phone number.' });
+        recordResult({
+          shopifyOrderId: requestedId,
+          status: 'FAILED',
+          error: 'Missing or invalid customer phone number.'
+        });
         continue;
       }
 
-      // Claim only this Firestore order document. Other orders belonging to
-      // the same phone number have independent whatsappConfirmation states.
+      // Firestore transaction prevents parallel requests/tabs from sending
+      // the same order-confirmation message more than once.
       const claim = await db.runTransaction(async transaction => {
-        const fresh = await transaction.get(orderRef);
+        const fresh = await transaction.get(orderDoc.ref);
         if (!fresh.exists) return { allowed: false, reason: 'Order no longer exists.' };
         const previous = fresh.data()?.whatsappConfirmation || {};
-        if (previous.status === 'SENT') return { allowed: false, reason: 'Confirmation already sent for this order.' };
-        if (previous.status === 'SENDING') return { allowed: false, reason: 'Confirmation is already being sent for this order.' };
-        transaction.set(orderRef, { whatsappConfirmation: {
+        if (previous.status === 'SENT') return { allowed: false, reason: 'Confirmation already sent.' };
+        if (previous.status === 'SENDING') return { allowed: false, reason: 'Confirmation is already being sent.' };
+        transaction.set(orderDoc.ref, { whatsappConfirmation: {
           ...previous, status: 'SENDING', startedAt: FieldValue.serverTimestamp(),
-          requestedOrderId: shopifyOrderId, error: ''
+          requestedOrderId: requestedId, error: ''
         } }, { merge: true });
         return { allowed: true };
       });
       if (!claim.allowed) {
-        recordResult({ shopifyOrderId, orderDocId, status: 'SKIPPED', error: claim.reason });
+        recordResult({ shopifyOrderId: requestedId, status: 'SKIPPED', error: claim.reason });
         continue;
       }
 
-      if (attemptedProviderSend) await waitForWhatsAppSendSlot(WHATSAPP_BULK_SEND_DELAY_MS);
+      if (attemptedProviderSend) {
+        await waitForWhatsAppSendSlot(WHATSAPP_BULK_SEND_DELAY_MS);
+      }
 
-      const message = buildWhatsAppConfirmationMessage(order, template, shopifyOrderId);
-      console.log(`WhatsApp confirmation: order=${shopifyOrderId}, firestoreDoc=${orderDocId}, product="${productName}"`);
+      const message = buildWhatsAppConfirmationMessage(order, template, requestedId);
+      console.log(`WhatsApp confirmation: order=${requestedId}, firestoreDoc=${orderDoc.id}, product="${productName}"`);
 
       attemptedProviderSend = true;
       const crmResponse = await axios.post(
         `${WACRM_API_BASE_URL}/api/enviar-texto/${encodeURIComponent(WACRM_API_TOKEN)}`,
         { phone, message },
-        { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 30000 }
+        {
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          timeout: 30000
+        }
       );
 
       if (crmResponse.data?.success !== true) {
-        await orderRef.set({ whatsappConfirmation: {
+        await orderDoc.ref.set({ whatsappConfirmation: {
           status: 'FAILED', failedAt: FieldValue.serverTimestamp(),
           error: crmResponse.data?.message || 'WhatsApp provider rejected the message.'
         } }, { merge: true });
-        recordResult({ shopifyOrderId, orderDocId, status: 'FAILED', error: crmResponse.data?.message || 'WhatsApp provider rejected the message.' });
+        recordResult({
+          shopifyOrderId: requestedId,
+          status: 'FAILED',
+          error: crmResponse.data?.message || 'WhatsApp provider rejected the message.'
+        });
         continue;
       }
 
-      await orderRef.set({ whatsappConfirmation: {
-        lastSentAt: FieldValue.serverTimestamp(), lastSentPhone: phone,
-        lastMessage: message, lastProductName: productName, status: 'SENT', error: ''
-      } }, { merge: true });
+      await orderDoc.ref.set({
+        whatsappConfirmation: {
+          lastSentAt: FieldValue.serverTimestamp(),
+          lastSentPhone: phone,
+          lastMessage: message,
+          lastProductName: productName,
+          status: 'SENT',
+          error: ''
+        }
+      }, { merge: true });
 
-      recordResult({ shopifyOrderId, orderDocId, status: 'SENT', customerName: order.customerName || '', phone, product: productName });
+      recordResult({
+        shopifyOrderId: requestedId,
+        status: 'SENT',
+        customerName: order.customerName || '',
+        phone,
+        product: productName
+      });
     } catch (error) {
-      console.error(`WhatsApp send failed for Firestore order ${orderDocId}:`, error?.response?.data || error?.message || error);
+      console.error(`WhatsApp send failed for ${requestedId}:`, error?.response?.data || error?.message || error);
       // A timeout may mean the provider accepted the message but its response was lost.
       // Keep UNKNOWN in that case so an operator checks before retrying.
       try {
-        await orderRef.set({ whatsappConfirmation: {
+        const failedDoc = resolvedDocs.get(requestedId);
+        if (failedDoc) await failedDoc.ref.set({ whatsappConfirmation: {
           status: error?.code === 'ECONNABORTED' ? 'UNKNOWN' : 'FAILED',
           failedAt: FieldValue.serverTimestamp(),
           error: error?.response?.data?.message || error?.message || 'Unable to send this WhatsApp message.'
@@ -1356,7 +1381,11 @@ async function processWhatsAppBulkConfirmationQueue(jobId, orderDocIds, template
       } catch (saveError) {
         console.error('Could not save WhatsApp failure state:', saveError?.message || saveError);
       }
-      recordResult({ orderDocId, status: 'FAILED', error: error?.response?.data?.message || error?.message || 'Unable to send this WhatsApp message.' });
+      recordResult({
+        shopifyOrderId: requestedId,
+        status: 'FAILED',
+        error: error?.response?.data?.message || error?.message || 'Unable to send this WhatsApp message.'
+      });
     }
   }
 
@@ -1366,38 +1395,27 @@ async function processWhatsAppBulkConfirmationQueue(jobId, orderDocIds, template
 
 // POST /api/whatsapp/orders/send-bulk — responds 202 and sends in background
 app.post('/api/whatsapp/orders/send-bulk', requireWhatsAppHubSession, async (req, res) => {
+  const rawOrderIds = req.body?.orderIds;
   const template = String(req.body?.template || '').trim();
-  let orderDocIds = [];
 
-  if (Array.isArray(req.body?.orderDocIds)) {
-    orderDocIds = [...new Set(req.body.orderDocIds.map(value => String(value || '').trim()).filter(Boolean))];
-  } else if (Array.isArray(req.body?.orderIds)) {
-    // Backward compatibility for older frontends: resolve Shopify IDs once,
-    // then run the queue against the exact Firestore documents.
-    try {
-      const orderIds = [...new Set(req.body.orderIds.map(normalizeHubShopifyOrderId).filter(Boolean))];
-      if (orderIds.length) {
-        const resolvedDocs = await resolveOrdersByShopifyIds(orderIds);
-        orderDocIds = [...new Set([...resolvedDocs.values()].map(docSnap => docSnap.id))];
-      }
-    } catch (error) {
-      console.error('Could not resolve legacy Shopify order IDs for confirmation:', error?.message || error);
-      return res.status(500).json({ success: false, message: 'Could not resolve the selected orders.' });
-    }
+  if (!Array.isArray(rawOrderIds) || rawOrderIds.length === 0) {
+    return res.status(400).json({ success: false, message: 'Please provide at least one Shopify order ID.' });
   }
-
-  if (!orderDocIds.length) {
-    return res.status(400).json({ success: false, message: 'Please provide at least one valid order document ID.' });
-  }
-  if (orderDocIds.length > 50) {
+  if (rawOrderIds.length > 50) {
     return res.status(400).json({ success: false, message: 'A maximum of 50 messages can be sent in one batch.' });
   }
   if (!template) {
     return res.status(400).json({ success: false, message: 'WhatsApp message template is required.' });
   }
 
-  const jobId = createWhatsAppJob('order-confirmation', orderDocIds.length);
-  processWhatsAppBulkConfirmationQueue(jobId, orderDocIds, template).catch(err => {
+  const orderIds = [...new Set(rawOrderIds.map(normalizeHubShopifyOrderId).filter(Boolean))];
+  if (!orderIds.length) {
+    return res.status(400).json({ success: false, message: 'No valid Shopify order IDs were provided.' });
+  }
+
+  const jobId = createWhatsAppJob('order-confirmation', orderIds.length);
+
+  processWhatsAppBulkConfirmationQueue(jobId, orderIds, template).catch(err => {
     console.error('Unhandled error in WhatsApp bulk confirmation queue:', err);
     const job = whatsappJobs.get(jobId);
     if (job) {
@@ -1408,7 +1426,10 @@ app.post('/api/whatsapp/orders/send-bulk', requireWhatsAppHubSession, async (req
   });
 
   return res.status(202).json({
-    success: true, queued: true, jobId, total: orderDocIds.length,
+    success: true,
+    queued: true,
+    jobId,
+    total: orderIds.length,
     delayBetweenMessagesMs: WHATSAPP_BULK_SEND_DELAY_MS
   });
 });
@@ -1469,7 +1490,7 @@ app.get('/api/whatsapp/automation/confirmation-status', requireWhatsAppHubSessio
   }
 });
 
-async function processWhatsAppFollowUpQueue(jobId, orderDocIds, template) {
+async function processWhatsAppFollowUpQueue(jobId, orderDocIds, template, allowResend = false) {
   const job = whatsappJobs.get(jobId);
   if (!job) return;
   let attemptedProviderSend = false;
@@ -1497,7 +1518,11 @@ async function processWhatsAppFollowUpQueue(jobId, orderDocIds, template) {
           return { allowed: false, skipped: true, reason: 'Tracking ID has already been allocated; follow-up is no longer needed.' };
         }
         const previous = current.whatsappFollowUp || {};
-        if (previous.status === 'SENT') return { allowed: false, skipped: true, reason: 'Follow-up message already sent.' };
+        // A normal send cannot duplicate a completed follow-up. An explicit
+        // user-triggered resend may send again for this same order only.
+        if (previous.status === 'SENT' && !allowResend) {
+          return { allowed: false, skipped: true, reason: 'Follow-up message already sent. Use Resend to send it again.' };
+        }
         if (previous.status === 'SENDING') return { allowed: false, skipped: true, reason: 'Follow-up message is already being sent.' };
         product = getExactWhatsAppProductName(current);
         if (!product) return { allowed: false, reason: 'Product name is missing.' };
@@ -1552,6 +1577,7 @@ async function processWhatsAppFollowUpQueue(jobId, orderDocIds, template) {
 
 app.post('/api/whatsapp/automation/followup/send', requireWhatsAppHubSession, async (req, res) => {
   const rawIds = req.body?.orderDocIds;
+  const allowResend = req.body?.allowResend === true;
   const template = String(req.body?.template || '').trim();
   if (!Array.isArray(rawIds) || rawIds.length === 0) {
     return res.status(400).json({ success: false, message: 'Select at least one unallocated order.' });
@@ -1564,7 +1590,7 @@ app.post('/api/whatsapp/automation/followup/send', requireWhatsAppHubSession, as
   if (!orderDocIds.length) return res.status(400).json({ success: false, message: 'No valid order document IDs were provided.' });
 
   const jobId = createWhatsAppJob('missed-call-follow-up', orderDocIds.length);
-  processWhatsAppFollowUpQueue(jobId, orderDocIds, template).catch(error => {
+  processWhatsAppFollowUpQueue(jobId, orderDocIds, template, allowResend).catch(error => {
     console.error('Follow-up queue failed:', error?.message || error);
     const job = whatsappJobs.get(jobId);
     if (job) { job.status = 'FAILED'; job.error = error.message || 'Follow-up queue failed.'; job.finishedAt = Date.now(); }
@@ -1574,18 +1600,14 @@ app.post('/api/whatsapp/automation/followup/send', requireWhatsAppHubSession, as
 
 app.get('/api/whatsapp/automation/unallocated', requireWhatsAppHubSession, async (req, res) => {
   try {
-    // Query only orders explicitly marked as not yet booked. The limit keeps
-    // this endpoint bounded; legacy orders without indiaPost.status must be
-    // backfilled to NOT_BOOKED before they can appear in this view.
+    // Always display the newest 200 orders, regardless of barcode allocation.
+    // Sending still re-checks tracking allocation inside the per-order transaction.
     const snapshot = await db.collection('orders')
-      .where('indiaPost.status', '==', 'NOT_BOOKED')
+      .orderBy('createdAt', 'desc')
       .limit(200)
       .get();
 
     const orders = snapshot.docs
-      // Keep the existing defensive check because older/inconsistent records
-      // may have a tracking number even while their status says NOT_BOOKED.
-      .filter(orderDoc => !getAssignedTrackingId(orderDoc.data() || {}))
       .map(orderDoc => {
         const data = orderDoc.data() || {};
         return {
@@ -1600,8 +1622,7 @@ app.get('/api/whatsapp/automation/unallocated', requireWhatsAppHubSession, async
           confirmationStatus: data.whatsappConfirmation?.status || 'PENDING',
           followupStatus: data.whatsappFollowUp?.status || 'READY'
         };
-      })
-      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+      });
     return res.json({ success: true, orders, limit: 200, hasMore: snapshot.size === 200 });
   } catch (error) {
     console.error('Unallocated WhatsApp orders lookup failed:', error?.message || error);
