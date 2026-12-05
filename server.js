@@ -32,7 +32,7 @@ app.use(express.json({
 }));
 
 // Deployment diagnostic: open /api/health to confirm which backend build is live.
-const ATWOK_API_BUILD = 'atwok-firestore-read-optimizations-2026-12-04-v1';
+const ATWOK_API_BUILD = 'atwok-global-whatsapp-queue-2026-12-05-v1';
 app.get('/api/health', (req, res) => {
   res.status(200).json({
     success: true,
@@ -330,6 +330,53 @@ function normalizeWhatsAppPhone(phone) {
 }
 
 // ============================================================
+// GLOBAL WHATSAPP AUTOMATION CONTROL + SHARED SEND SLOT
+// ============================================================
+const WHATSAPP_GLOBAL_GAP_MS = 60 * 1000;
+const whatsappControlRef = db.collection('systemSettings').doc('whatsappAutomationControl');
+const whatsappQueueRef = db.collection('systemSettings').doc('whatsappGlobalSendQueue');
+
+async function getWhatsAppAutomationControl() {
+  const snap = await whatsappControlRef.get();
+  const data = snap.exists ? snap.data() : {};
+  return { enabled: data.enabled !== false, updatedAt: data.updatedAt || null, updatedBy: data.updatedBy || '' };
+}
+
+async function setWhatsAppAutomationControl(enabled, updatedBy = 'dashboard') {
+  await whatsappControlRef.set({ enabled: Boolean(enabled), updatedAt: FieldValue.serverTimestamp(), updatedBy: String(updatedBy).slice(0, 120) }, { merge: true });
+  return getWhatsAppAutomationControl();
+}
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// Every WACRM send, regardless of automation type or backend instance, reserves
+// its slot in Firestore. When disabled, workers wait here and resume when enabled.
+async function sendWhatsAppThroughGlobalQueue(url, payload, config = {}) {
+  while (true) {
+    const control = await getWhatsAppAutomationControl();
+    if (!control.enabled) { await sleep(2000); continue; }
+
+    const slot = await db.runTransaction(async transaction => {
+      const [controlSnap, queueSnap] = await Promise.all([
+        transaction.get(whatsappControlRef), transaction.get(whatsappQueueRef)
+      ]);
+      const enabled = !controlSnap.exists || controlSnap.data()?.enabled !== false;
+      if (!enabled) return { paused: true };
+      const now = Date.now();
+      const nextAt = Number(queueSnap.data()?.nextSendAtMs || 0);
+      const sendAt = Math.max(now, nextAt);
+      transaction.set(whatsappQueueRef, { nextSendAtMs: sendAt + WHATSAPP_GLOBAL_GAP_MS, reservedAt: FieldValue.serverTimestamp() }, { merge: true });
+      return { sendAt };
+    });
+    if (slot.paused) continue;
+    if (slot.sendAt > Date.now()) await sleep(slot.sendAt - Date.now());
+    const latest = await getWhatsAppAutomationControl();
+    if (!latest.enabled) continue;
+    return axios.post(url, payload, config);
+  }
+}
+
+// ============================================================
 // WHATSAPP TEST MESSAGE API
 // ============================================================
 
@@ -365,7 +412,7 @@ app.post('/api/whatsapp/test', async (req, res) => {
       });
     }
 
-    const response = await axios.post(
+    const response = await sendWhatsAppThroughGlobalQueue(
       `${WACRM_API_BASE_URL}/api/enviar-texto/${encodeURIComponent(WACRM_API_TOKEN)}`,
       {
         phone: normalizeWhatsAppPhone(phone),
@@ -504,6 +551,20 @@ function requireWhatsAppHubSession(req, res, next) {
   }
   return next();
 }
+
+
+app.get('/api/whatsapp/automation-control', requireWhatsAppHubSession, async (req, res) => {
+  try { return res.json({ success: true, control: await getWhatsAppAutomationControl(), minimumGapMs: WHATSAPP_GLOBAL_GAP_MS }); }
+  catch (error) { return res.status(500).json({ success: false, message: error.message || 'Could not load WhatsApp control.' }); }
+});
+
+app.post('/api/whatsapp/automation-control', requireWhatsAppHubSession, async (req, res) => {
+  try {
+    if (typeof req.body?.enabled !== 'boolean') return res.status(400).json({ success: false, message: 'enabled must be true or false.' });
+    const control = await setWhatsAppAutomationControl(req.body.enabled, 'ATWOK Automation Centre');
+    return res.json({ success: true, control, message: control.enabled ? 'WhatsApp automations enabled. Waiting messages will resume.' : 'WhatsApp automations paused. No new messages will be sent.' });
+  } catch (error) { return res.status(500).json({ success: false, message: error.message || 'Could not update WhatsApp control.' }); }
+});
 
 // ============================================================
 // SHOPIFY NEW-ORDER MANUAL SYNC (NO HISTORICAL IMPORT)
@@ -1081,7 +1142,7 @@ async function sendAutomaticOrderConfirmation(orderDocId) {
   const message = buildWhatsAppConfirmationMessage(order, AUTO_ORDER_CONFIRMATION_TEMPLATE, order.shopifyOrderId || order.orderId || '');
   try {
     if (!WACRM_API_TOKEN) throw new Error('WhatsApp CRM token is missing.');
-    const response = await axios.post(
+    const response = await sendWhatsAppThroughGlobalQueue(
       `${WACRM_API_BASE_URL}/api/enviar-texto/${encodeURIComponent(WACRM_API_TOKEN)}`,
       { phone, message },
       { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 30000 }
@@ -1118,7 +1179,7 @@ async function sendAutomaticOrderConfirmation(orderDocId) {
   }
 }
 
-const WHATSAPP_BULK_SEND_DELAY_MS = 30 * 1000;
+const WHATSAPP_BULK_SEND_DELAY_MS = WHATSAPP_GLOBAL_GAP_MS;
 const waitForWhatsAppSendSlot = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 const whatsappJobs = new Map();
@@ -1319,15 +1380,11 @@ async function processWhatsAppBulkConfirmationQueue(jobId, orderIds, template) {
         continue;
       }
 
-      if (attemptedProviderSend) {
-        await waitForWhatsAppSendSlot(WHATSAPP_BULK_SEND_DELAY_MS);
-      }
-
       const message = buildWhatsAppConfirmationMessage(order, template, requestedId);
       console.log(`WhatsApp confirmation: order=${requestedId}, firestoreDoc=${orderDoc.id}, product="${productName}"`);
 
       attemptedProviderSend = true;
-      const crmResponse = await axios.post(
+      const crmResponse = await sendWhatsAppThroughGlobalQueue(
         `${WACRM_API_BASE_URL}/api/enviar-texto/${encodeURIComponent(WACRM_API_TOKEN)}`,
         { phone, message },
         {
@@ -1543,10 +1600,9 @@ async function processWhatsAppFollowUpQueue(jobId, orderDocIds, template, allowR
         continue;
       }
 
-      if (attemptedProviderSend) await waitForWhatsAppSendSlot(WHATSAPP_BULK_SEND_DELAY_MS);
       const message = buildWhatsAppConfirmationMessage(order, template, order.shopifyOrderId || order.orderId || '');
       attemptedProviderSend = true;
-      const response = await axios.post(
+      const response = await sendWhatsAppThroughGlobalQueue(
         `${WACRM_API_BASE_URL}/api/enviar-texto/${encodeURIComponent(WACRM_API_TOKEN)}`,
         { phone, message },
         { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 30000 }
@@ -1704,7 +1760,7 @@ app.post('/api/whatsapp/hold/send', requireWhatsAppHubSession, async (req, res) 
       `Please contact or visit the post office to collect your parcel.\n\n` +
       `Thank you,\nTeam ATWOK ❤️`;
 
-    const response = await axios.post(
+    const response = await sendWhatsAppThroughGlobalQueue(
       `${WACRM_API_BASE_URL}/api/enviar-texto/${encodeURIComponent(WACRM_API_TOKEN)}`,
       { phone, message },
       { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 30000 }
@@ -1879,14 +1935,10 @@ async function processTrackingWhatsAppQueue(jobId, orderDocIds) {
       const phone = claim.phone;
       const productName = claim.productName;
 
-      if (attemptedProviderSend) {
-        await waitForWhatsAppSendSlot(WHATSAPP_BULK_SEND_DELAY_MS);
-      }
-
       const message = buildTrackingDispatchMessage(order, trackingId);
       attemptedProviderSend = true;
 
-      const crmResponse = await axios.post(
+      const crmResponse = await sendWhatsAppThroughGlobalQueue(
         `${WACRM_API_BASE_URL}/api/enviar-texto/${encodeURIComponent(WACRM_API_TOKEN)}`,
         { phone, message },
         {
@@ -2068,7 +2120,7 @@ app.post('/api/whatsapp/rto/send', requireWhatsAppHubSession, async (req, res) =
       `Thank you,\nTeam ATWOK ❤️` +
       (supportPhone ? `\nSupport: ${supportPhone}` : '');
 
-    const response = await axios.post(
+    const response = await sendWhatsAppThroughGlobalQueue(
       `${WACRM_API_BASE_URL}/api/enviar-texto/${encodeURIComponent(WACRM_API_TOKEN)}`,
       { phone, message },
       { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 30000 }
