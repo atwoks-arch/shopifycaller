@@ -330,11 +330,13 @@ function normalizeWhatsAppPhone(phone) {
 }
 
 // ============================================================
-// GLOBAL WHATSAPP AUTOMATION CONTROL + SHARED SEND SLOT
+// GLOBAL WHATSAPP AUTOMATION CONTROL + SHARED DYNAMIC SEND QUEUE
 // ============================================================
 const WHATSAPP_GLOBAL_GAP_MS = 60 * 1000;
+const WHATSAPP_BACKLOG_EXTRA_MS = 10 * 1000;
 const whatsappControlRef = db.collection('systemSettings').doc('whatsappAutomationControl');
 const whatsappQueueRef = db.collection('systemSettings').doc('whatsappGlobalSendQueue');
+const whatsappQueueTicketsRef = whatsappQueueRef.collection('tickets');
 
 async function getWhatsAppAutomationControl() {
   const snap = await whatsappControlRef.get();
@@ -349,10 +351,21 @@ async function setWhatsAppAutomationControl(enabled, updatedBy = 'dashboard') {
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-// Every WACRM send, regardless of automation type or backend instance, reserves
-// its slot in Firestore. When disabled, workers wait here and resume when enabled.
+function safeQueueText(value, max = 120) {
+  return String(value || '').trim().slice(0, max);
+}
+
+// Every WACRM send reserves one shared Firestore slot. The first message can
+// send immediately. Each waiting message adds 10 seconds to the next slot's gap:
+// 2nd = 60s, 3rd = 70s, 4th = 80s, and so on while jobs are waiting.
 async function sendWhatsAppThroughGlobalQueue(url, payload, config = {}) {
-  while (true) {
+  const queueMeta = config.queueMeta || {};
+  const requestConfig = { ...config };
+  delete requestConfig.queueMeta;
+  const ticketRef = whatsappQueueTicketsRef.doc();
+  let ticketCreated = false;
+
+  while (!ticketCreated) {
     const control = await getWhatsAppAutomationControl();
     if (!control.enabled) { await sleep(2000); continue; }
 
@@ -362,17 +375,105 @@ async function sendWhatsAppThroughGlobalQueue(url, payload, config = {}) {
       ]);
       const enabled = !controlSnap.exists || controlSnap.data()?.enabled !== false;
       if (!enabled) return { paused: true };
+
       const now = Date.now();
-      const nextAt = Number(queueSnap.data()?.nextSendAtMs || 0);
+      const queueData = queueSnap.exists ? queueSnap.data() || {} : {};
+      const nextAt = Number(queueData.nextSendAtMs || 0);
       const sendAt = Math.max(now, nextAt);
-      transaction.set(whatsappQueueRef, { nextSendAtMs: sendAt + WHATSAPP_GLOBAL_GAP_MS, reservedAt: FieldValue.serverTimestamp() }, { merge: true });
-      return { sendAt };
+      const waitingCount = Math.max(0, Number(queueData.pendingCount || 0));
+      const gapForFollowingJob = WHATSAPP_GLOBAL_GAP_MS + (waitingCount * WHATSAPP_BACKLOG_EXTRA_MS);
+      const isWaiting = sendAt > now;
+
+      transaction.set(whatsappQueueRef, {
+        nextSendAtMs: sendAt + gapForFollowingJob,
+        pendingCount: waitingCount + (isWaiting ? 1 : 0),
+        reservedAt: FieldValue.serverTimestamp(),
+        lastGapMs: isWaiting ? gapForFollowingJob : WHATSAPP_GLOBAL_GAP_MS
+      }, { merge: true });
+      transaction.set(ticketRef, {
+        automationType: safeQueueText(queueMeta.type || 'WHATSAPP', 40),
+        barcodeId: safeQueueText(queueMeta.barcodeId || queueMeta.trackingId, 80),
+        orderId: safeQueueText(queueMeta.orderId, 80),
+        customerName: safeQueueText(queueMeta.customerName, 100),
+        status: isWaiting ? 'WAITING' : 'SENDING',
+        active: true,
+        createdAt: FieldValue.serverTimestamp(),
+        createdAtMs: now,
+        sendAtMs: sendAt,
+        waitMs: Math.max(0, sendAt - now)
+      });
+      return { sendAt, isWaiting };
     });
+
     if (slot.paused) continue;
-    if (slot.sendAt > Date.now()) await sleep(slot.sendAt - Date.now());
-    const latest = await getWhatsAppAutomationControl();
-    if (!latest.enabled) continue;
-    return axios.post(url, payload, config);
+    ticketCreated = true;
+
+    if (slot.isWaiting) {
+      while (Date.now() < slot.sendAt) {
+        const latestControl = await getWhatsAppAutomationControl();
+        if (!latestControl.enabled) { await sleep(2000); continue; }
+        await sleep(Math.min(1000, Math.max(50, slot.sendAt - Date.now())));
+      }
+    }
+
+    // A Firestore lease ensures only one provider request is active at a time,
+    // even if multiple Render instances wake up together or a request runs long.
+    let acquiredSendLock = false;
+    while (!acquiredSendLock) {
+      while (!(await getWhatsAppAutomationControl()).enabled) await sleep(2000);
+      acquiredSendLock = await db.runTransaction(async transaction => {
+        const [ticketSnap, queueSnap] = await Promise.all([
+          transaction.get(ticketRef), transaction.get(whatsappQueueRef)
+        ]);
+        if (!ticketSnap.exists) return false;
+        const queueData = queueSnap.exists ? queueSnap.data() || {} : {};
+        const activeTicketId = String(queueData.inFlightTicketId || '');
+        const leaseUntil = Number(queueData.inFlightLeaseUntilMs || 0);
+        const now = Date.now();
+        if (activeTicketId && activeTicketId !== ticketRef.id && leaseUntil > now) return false;
+        const ticketData = ticketSnap.data() || {};
+        if (ticketData.status === 'WAITING') {
+          const pendingCount = Math.max(0, Number(queueData.pendingCount || 0));
+          transaction.set(whatsappQueueRef, { pendingCount: Math.max(0, pendingCount - 1) }, { merge: true });
+        }
+        transaction.set(whatsappQueueRef, {
+          inFlightTicketId: ticketRef.id,
+          inFlightLeaseUntilMs: now + 60000,
+          inFlightStartedAtMs: now
+        }, { merge: true });
+        transaction.set(ticketRef, { status: 'SENDING', startedAt: FieldValue.serverTimestamp() }, { merge: true });
+        return true;
+      });
+      if (!acquiredSendLock) await sleep(500);
+    }
+
+    try {
+      // Once this worker owns the global send lock, let this in-flight request
+      // finish even if the pause toggle changes; subsequent jobs remain paused.
+      const response = await axios.post(url, payload, requestConfig);
+      if (response.data?.success !== true) {
+        const providerError = new Error(response.data?.message || 'WhatsApp provider rejected the message.');
+        providerError.response = { data: response.data, status: response.status };
+        throw providerError;
+      }
+      await db.runTransaction(async transaction => {
+        const queueSnap = await transaction.get(whatsappQueueRef);
+        if (String(queueSnap.data()?.inFlightTicketId || '') === ticketRef.id) {
+          transaction.set(whatsappQueueRef, { inFlightTicketId: '', inFlightLeaseUntilMs: 0, inFlightStartedAtMs: 0 }, { merge: true });
+        }
+        transaction.set(ticketRef, { status: 'SENT', active: false, finishedAt: FieldValue.serverTimestamp() }, { merge: true });
+      }).catch(() => {});
+      return response;
+    } catch (error) {
+      await db.runTransaction(async transaction => {
+        const queueSnap = await transaction.get(whatsappQueueRef);
+        if (String(queueSnap.data()?.inFlightTicketId || '') === ticketRef.id) {
+          transaction.set(whatsappQueueRef, { inFlightTicketId: '', inFlightLeaseUntilMs: 0, inFlightStartedAtMs: 0 }, { merge: true });
+        }
+        transaction.set(ticketRef, { status: 'FAILED', active: false, error: safeQueueText(error?.response?.data?.message || error?.message || 'WhatsApp send failed.', 300), finishedAt: FieldValue.serverTimestamp() }, { merge: true });
+      }).catch(() => {});
+      throw error;
+    }
   }
 }
 
@@ -423,7 +524,8 @@ app.post('/api/whatsapp/test', async (req, res) => {
           'Content-Type': 'application/json',
           Accept: 'application/json'
         },
-        timeout: 30000
+        timeout: 30000,
+        queueMeta: { type: 'TEST', customerName: 'Test message' }
       }
     );
 
@@ -554,8 +656,20 @@ function requireWhatsAppHubSession(req, res, next) {
 
 
 app.get('/api/whatsapp/automation-control', requireWhatsAppHubSession, async (req, res) => {
-  try { return res.json({ success: true, control: await getWhatsAppAutomationControl(), minimumGapMs: WHATSAPP_GLOBAL_GAP_MS }); }
+  try { return res.json({ success: true, control: await getWhatsAppAutomationControl(), minimumGapMs: WHATSAPP_GLOBAL_GAP_MS, backlogExtraMs: WHATSAPP_BACKLOG_EXTRA_MS }); }
   catch (error) { return res.status(500).json({ success: false, message: error.message || 'Could not load WhatsApp control.' }); }
+});
+
+app.get('/api/whatsapp/queue', requireWhatsAppHubSession, async (req, res) => {
+  try {
+    const snapshot = await whatsappQueueTicketsRef.where('active', '==', true).limit(100).get();
+    const items = snapshot.docs.map(item => ({ id: item.id, ...item.data() }))
+      .sort((a, b) => Number(a.sendAtMs || 0) - Number(b.sendAtMs || 0));
+    return res.json({ success: true, items, pendingCount: items.filter(item => item.status === 'WAITING').length });
+  } catch (error) {
+    console.error('WhatsApp queue lookup failed:', error?.message || error);
+    return res.status(500).json({ success: false, message: 'Could not load the WhatsApp queue.' });
+  }
 });
 
 app.post('/api/whatsapp/automation-control', requireWhatsAppHubSession, async (req, res) => {
@@ -1145,7 +1259,7 @@ async function sendAutomaticOrderConfirmation(orderDocId) {
     const response = await sendWhatsAppThroughGlobalQueue(
       `${WACRM_API_BASE_URL}/api/enviar-texto/${encodeURIComponent(WACRM_API_TOKEN)}`,
       { phone, message },
-      { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 30000 }
+      { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 30000, queueMeta: { type: 'ORDER_CONFIRMATION', orderId: order.shopifyOrderId || order.orderId || orderDocId, customerName: order.customerName } }
     );
     if (response.data?.success !== true) {
       throw new Error(response.data?.message || 'WhatsApp provider rejected the confirmation message.');
@@ -1389,7 +1503,8 @@ async function processWhatsAppBulkConfirmationQueue(jobId, orderIds, template) {
         { phone, message },
         {
           headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-          timeout: 30000
+          timeout: 30000,
+          queueMeta: { type: 'ORDER_CONFIRMATION', orderId: requestedId, customerName: order.customerName }
         }
       );
 
@@ -1605,7 +1720,7 @@ async function processWhatsAppFollowUpQueue(jobId, orderDocIds, template, allowR
       const response = await sendWhatsAppThroughGlobalQueue(
         `${WACRM_API_BASE_URL}/api/enviar-texto/${encodeURIComponent(WACRM_API_TOKEN)}`,
         { phone, message },
-        { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 30000 }
+        { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 30000, queueMeta: { type: 'FOLLOW_UP', orderId: order.shopifyOrderId || order.orderId || orderDocId, customerName: order.customerName } }
       );
       if (response.data?.success !== true) throw new Error(response.data?.message || 'WhatsApp provider rejected the follow-up message.');
 
@@ -1763,7 +1878,7 @@ app.post('/api/whatsapp/hold/send', requireWhatsAppHubSession, async (req, res) 
     const response = await sendWhatsAppThroughGlobalQueue(
       `${WACRM_API_BASE_URL}/api/enviar-texto/${encodeURIComponent(WACRM_API_TOKEN)}`,
       { phone, message },
-      { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 30000 }
+      { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 30000, queueMeta: { type: 'HOLD', barcodeId: trackingId, orderId: order.orderId || order.shopifyOrderId, customerName } }
     );
     if (response.data?.success !== true) throw new Error(response.data?.message || 'WhatsApp provider rejected the Hold message.');
 
@@ -1946,7 +2061,8 @@ async function processTrackingWhatsAppQueue(jobId, orderDocIds) {
             'Content-Type': 'application/json',
             Accept: 'application/json'
           },
-          timeout: 30000
+          timeout: 30000,
+          queueMeta: { type: 'DISPATCH', barcodeId: trackingId, orderId: order.shopifyOrderId || order.orderId || orderDocId, customerName: order.customerName }
         }
       );
 
@@ -2120,24 +2236,36 @@ app.post('/api/whatsapp/rto/send', requireWhatsAppHubSession, async (req, res) =
       `Thank you,\nTeam ATWOK ❤️` +
       (supportPhone ? `\nSupport: ${supportPhone}` : '');
 
-    const response = await sendWhatsAppThroughGlobalQueue(
-      `${WACRM_API_BASE_URL}/api/enviar-texto/${encodeURIComponent(WACRM_API_TOKEN)}`,
-      { phone, message },
-      { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 30000 }
-    );
-    if (response.data?.success !== true) throw new Error(response.data?.message || 'WhatsApp provider rejected the RTO message.');
-
-    await orderRef.set({
-      rtoWhatsApp: {
-        status: 'SENT', trackingId: requestedTrackingId, phone, message,
-        sentAt: FieldValue.serverTimestamp(), error: ''
+    // Queue the RTO message in the background. The scanner gets an immediate
+    // acknowledgement and can accept the next barcode without waiting for WhatsApp.
+    setImmediate(async () => {
+      try {
+        const response = await sendWhatsAppThroughGlobalQueue(
+          `${WACRM_API_BASE_URL}/api/enviar-texto/${encodeURIComponent(WACRM_API_TOKEN)}`,
+          { phone, message },
+          { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 30000, queueMeta: { type: 'RTO', barcodeId: requestedTrackingId, orderId, customerName } }
+        );
+        if (response.data?.success !== true) throw new Error(response.data?.message || 'WhatsApp provider rejected the RTO message.');
+        await orderRef.set({
+          rtoWhatsApp: { status: 'SENT', trackingId: requestedTrackingId, phone, message, sentAt: FieldValue.serverTimestamp(), error: '' }
+        }, { merge: true });
+        await saveWhatsAppAutomationLog('RTO', {
+          status: 'SENT', orderDocId, shopifyOrderId: order.shopifyOrderId || order.orderId || '',
+          customerName, phone, product: productName, trackingId: requestedTrackingId
+        });
+      } catch (error) {
+        const detail = error?.response?.data?.message || error?.message || 'RTO WhatsApp send failed.';
+        console.error('Background RTO WhatsApp send failed:', detail);
+        await orderRef.set({
+          rtoWhatsApp: { status: error?.code === 'ECONNABORTED' ? 'UNKNOWN' : 'FAILED', trackingId: requestedTrackingId, failedAt: FieldValue.serverTimestamp(), error: detail }
+        }, { merge: true }).catch(saveError => console.error('Could not save RTO failure:', saveError?.message || saveError));
+        await saveWhatsAppAutomationLog('RTO', {
+          status: 'FAILED', orderDocId, shopifyOrderId: order.shopifyOrderId || order.orderId || '',
+          customerName, phone, product: productName, trackingId: requestedTrackingId, error: detail
+        });
       }
-    }, { merge: true });
-    await saveWhatsAppAutomationLog('RTO', {
-      status: 'SENT', orderDocId, shopifyOrderId: order.shopifyOrderId || order.orderId || '',
-      customerName, phone, product: productName, trackingId: requestedTrackingId
     });
-    return res.json({ success: true, alreadySent: false, message: 'RTO WhatsApp message sent successfully.' });
+    return res.status(202).json({ success: true, queued: true, alreadySent: false, trackingId: requestedTrackingId, message: 'RTO scan accepted. WhatsApp message added to the shared queue.' });
   } catch (error) {
     console.error('RTO WhatsApp send failed:', error?.response?.data || error?.message || error);
     await orderRef.set({
