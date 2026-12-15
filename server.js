@@ -867,6 +867,7 @@ app.post('/api/shopify/orders-by-id-range', requireShopifySyncSession, async (re
   };
   const from = parseId(fromId);
   const to = parseId(toId);
+
   if (!from || !to || from.prefix !== to.prefix || from.number > to.number) {
     return res.status(400).json({ success: false, message: 'Enter valid Shopify IDs with the same prefix and an ascending numeric range (for example AS4200 to AS4280).' });
   }
@@ -875,10 +876,13 @@ app.post('/api/shopify/orders-by-id-range', requireShopifySyncSession, async (re
   }
 
   try {
-    const prefix = from.prefix;
-    const search = `name:${prefix}*`;
+    // Use explicit order-name searches. Shopify's wildcard name search can
+    // return no matches for valid order names, so avoid name:PREFIX* here.
+    const requestedNames = [];
+    for (let number = from.number; number <= to.number; number += 1) requestedNames.push(`${from.prefix}${number}`);
+
     const query = `query OrderCallingRange($cursor: String, $search: String!) {
-      orders(first: 250, after: $cursor, query: $search, sortKey: CREATED_AT, reverse: true) {
+      orders(first: 250, after: $cursor, query: $search) {
         edges { node {
           id name createdAt email phone displayFinancialStatus paymentGatewayNames
           totalPriceSet { shopMoney { amount currencyCode } }
@@ -892,48 +896,55 @@ app.post('/api/shopify/orders-by-id-range', requireShopifySyncSession, async (re
       }
     }`;
 
-    let cursor = null;
-    let pages = 0;
-    let fetched = 0;
+    const foundByName = new Map();
     let created = 0;
     let updated = 0;
-    const matchingOrders = [];
-    const seenShopifyIds = new Set();
+    let fetched = 0;
+    let queryGroups = 0;
 
-    do {
-      const data = await shopifyGraphql(query, { cursor, search });
-      const connection = data?.orders;
-      if (!connection) throw new Error('Shopify returned an empty orders response.');
+    for (let offset = 0; offset < requestedNames.length; offset += 40) {
+      const group = requestedNames.slice(offset, offset + 40);
+      const search = group.map(name => `name:${name}`).join(' OR ');
+      let cursor = null;
+      let pages = 0;
+      do {
+        const data = await shopifyGraphql(query, { cursor, search });
+        const connection = data?.orders;
+        if (!connection) throw new Error(`Shopify returned an empty orders response while checking ${group[0]}–${group[group.length - 1]}.`);
 
-      for (const edge of connection.edges || []) {
-        const node = edge.node;
-        const rawName = String(node?.name || '').trim().replace(/^#/, '').toUpperCase();
-        const match = rawName.match(/^([A-Z]+)(\d+)$/);
-        if (!match || match[1] !== prefix || Number(match[2]) < from.number || Number(match[2]) > to.number) continue;
-        if (seenShopifyIds.has(rawName)) continue;
-        seenShopifyIds.add(rawName);
+        for (const edge of connection.edges || []) {
+          const node = edge.node || {};
+          const normalizedName = String(node.name || '').trim().replace(/^#/, '').toUpperCase();
+          const match = normalizedName.match(/^([A-Z]+)(\d+)$/);
+          if (!match || match[1] !== from.prefix) continue;
+          const orderNumber = Number(match[2]);
+          if (orderNumber < from.number || orderNumber > to.number || foundByName.has(normalizedName)) continue;
 
-        const firebaseOrder = shopifyGraphqlOrderToFirebaseOrder(node);
-        const saved = await saveOrUpdateOrder(firebaseOrder);
-        const docSnapshot = await db.collection('orders').doc(saved.orderDocId).get();
-        if (!docSnapshot.exists) continue;
-        matchingOrders.push({ id: docSnapshot.id, ...docSnapshot.data() });
-        fetched += 1;
-        if (saved.status === 'created') created += 1;
-        else updated += 1;
-      }
+          const firebaseOrder = shopifyGraphqlOrderToFirebaseOrder(node);
+          if (!firebaseOrder.shopifyOrderId) continue;
+          const saved = await saveOrUpdateOrder(firebaseOrder);
+          const orderDoc = await db.collection('orders').doc(saved.orderDocId).get();
+          if (!orderDoc.exists) continue;
+          foundByName.set(normalizedName, { id: orderDoc.id, ...orderDoc.data() });
+          fetched += 1;
+          if (saved.status === 'created') created += 1;
+          else updated += 1;
+        }
 
-      pages += 1;
-      cursor = connection.pageInfo?.endCursor || null;
-      if (!connection.pageInfo?.hasNextPage) break;
-      if (pages >= 40) throw new Error('Safety limit reached while searching Shopify orders. Narrow the ID range and try again.');
-    } while (cursor);
+        pages += 1;
+        cursor = connection.pageInfo?.endCursor || null;
+        if (!connection.pageInfo?.hasNextPage) break;
+        if (pages >= 5) throw new Error(`Safety limit reached while checking Shopify order names beginning at ${group[0]}. Try a smaller range.`);
+      } while (cursor);
+      queryGroups += 1;
+    }
 
-    matchingOrders.sort((a, b) => {
+    const orders = [...foundByName.values()].sort((a, b) => {
       const getNumber = value => Number(String(value || '').replace(/^#?[A-Z]+/i, '')) || 0;
       return getNumber(a.shopifyOrderId) - getNumber(b.shopifyOrderId);
     });
-    return res.json({ success: true, fromId, toId, fetched, created, updated, orders: matchingOrders });
+    console.log(`Order Calling Shopify range ${fromId}–${toId}: ${orders.length} matching orders across ${queryGroups} search group(s).`);
+    return res.json({ success: true, fromId, toId, fetched, created, updated, orders });
   } catch (error) {
     console.error('Shopify Order Calling range fetch failed:', error.response?.data || error.message);
     return res.status(502).json({ success: false, message: error.response?.data?.errors?.[0]?.message || error.message || 'Could not fetch this order range from Shopify.' });
