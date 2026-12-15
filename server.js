@@ -856,6 +856,91 @@ app.post('/api/shopify/sync-new-orders', requireShopifySyncSession, async (req, 
 
 
 // ============================================================
+// SHOPIFY ORDER CALLING: FETCH AN EXPLICIT SHOPIFY ID RANGE
+// ============================================================
+app.post('/api/shopify/orders-by-id-range', requireShopifySyncSession, async (req, res) => {
+  const fromId = String(req.body?.fromId || '').trim().toUpperCase();
+  const toId = String(req.body?.toId || '').trim().toUpperCase();
+  const parseId = value => {
+    const match = value.match(/^#?([A-Z]+)(\d+)$/);
+    return match ? { prefix: match[1], number: Number(match[2]) } : null;
+  };
+  const from = parseId(fromId);
+  const to = parseId(toId);
+  if (!from || !to || from.prefix !== to.prefix || from.number > to.number) {
+    return res.status(400).json({ success: false, message: 'Enter valid Shopify IDs with the same prefix and an ascending numeric range (for example AS4200 to AS4280).' });
+  }
+  if (to.number - from.number > 5000) {
+    return res.status(400).json({ success: false, message: 'The selected range is too large. Please request a maximum of 5,001 order numbers at a time.' });
+  }
+
+  try {
+    const prefix = from.prefix;
+    const search = `name:${prefix}*`;
+    const query = `query OrderCallingRange($cursor: String, $search: String!) {
+      orders(first: 250, after: $cursor, query: $search, sortKey: CREATED_AT, reverse: true) {
+        edges { node {
+          id name createdAt email phone displayFinancialStatus paymentGatewayNames
+          totalPriceSet { shopMoney { amount currencyCode } }
+          customer { firstName lastName email }
+          shippingAddress { firstName lastName phone address1 address2 city province provinceCode zip }
+          billingAddress { firstName lastName phone address1 address2 city province provinceCode zip }
+          customAttributes { key value }
+          lineItems(first: 100) { nodes { id title variantTitle quantity sku originalUnitPriceSet { shopMoney { amount } } } }
+        } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }`;
+
+    let cursor = null;
+    let pages = 0;
+    let fetched = 0;
+    let created = 0;
+    let updated = 0;
+    const matchingOrders = [];
+    const seenShopifyIds = new Set();
+
+    do {
+      const data = await shopifyGraphql(query, { cursor, search });
+      const connection = data?.orders;
+      if (!connection) throw new Error('Shopify returned an empty orders response.');
+
+      for (const edge of connection.edges || []) {
+        const node = edge.node;
+        const rawName = String(node?.name || '').trim().replace(/^#/, '').toUpperCase();
+        const match = rawName.match(/^([A-Z]+)(\d+)$/);
+        if (!match || match[1] !== prefix || Number(match[2]) < from.number || Number(match[2]) > to.number) continue;
+        if (seenShopifyIds.has(rawName)) continue;
+        seenShopifyIds.add(rawName);
+
+        const firebaseOrder = shopifyGraphqlOrderToFirebaseOrder(node);
+        const saved = await saveOrUpdateOrder(firebaseOrder);
+        const docSnapshot = await db.collection('orders').doc(saved.orderDocId).get();
+        if (!docSnapshot.exists) continue;
+        matchingOrders.push({ id: docSnapshot.id, ...docSnapshot.data() });
+        fetched += 1;
+        if (saved.status === 'created') created += 1;
+        else updated += 1;
+      }
+
+      pages += 1;
+      cursor = connection.pageInfo?.endCursor || null;
+      if (!connection.pageInfo?.hasNextPage) break;
+      if (pages >= 40) throw new Error('Safety limit reached while searching Shopify orders. Narrow the ID range and try again.');
+    } while (cursor);
+
+    matchingOrders.sort((a, b) => {
+      const getNumber = value => Number(String(value || '').replace(/^#?[A-Z]+/i, '')) || 0;
+      return getNumber(a.shopifyOrderId) - getNumber(b.shopifyOrderId);
+    });
+    return res.json({ success: true, fromId, toId, fetched, created, updated, orders: matchingOrders });
+  } catch (error) {
+    console.error('Shopify Order Calling range fetch failed:', error.response?.data || error.message);
+    return res.status(502).json({ success: false, message: error.response?.data?.errors?.[0]?.message || error.message || 'Could not fetch this order range from Shopify.' });
+  }
+});
+
+// ============================================================
 // SHOPIFY DATE-WISE ORDER COUNT ONLY (NO ORDER RECORD FETCH)
 // ============================================================
 app.get('/api/shopify/orders-count', requireShopifySyncSession, async (req, res) => {
