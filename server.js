@@ -862,7 +862,7 @@ app.post('/api/shopify/orders-by-id-range', requireShopifySyncSession, async (re
   const fromId = String(req.body?.fromId || '').trim().toUpperCase();
   const toId = String(req.body?.toId || '').trim().toUpperCase();
   const parseId = value => {
-    const match = value.match(/^#?([A-Z]+)(\d+)$/);
+    const match = value.match(/^#?([A-Z]+)-?(\d+)$/);
     return match ? { prefix: match[1], number: Number(match[2]) } : null;
   };
   const from = parseId(fromId);
@@ -879,7 +879,7 @@ app.post('/api/shopify/orders-by-id-range', requireShopifySyncSession, async (re
     // Use explicit order-name searches. Shopify's wildcard name search can
     // return no matches for valid order names, so avoid name:PREFIX* here.
     const requestedNames = [];
-    for (let number = from.number; number <= to.number; number += 1) requestedNames.push(`${from.prefix}${number}`);
+    for (let number = from.number; number <= to.number; number += 1) requestedNames.push(`${from.prefix}-${number}`);
 
     const query = `query OrderCallingRange($cursor: String, $search: String!) {
       orders(first: 250, after: $cursor, query: $search) {
@@ -904,7 +904,7 @@ app.post('/api/shopify/orders-by-id-range', requireShopifySyncSession, async (re
 
     for (let offset = 0; offset < requestedNames.length; offset += 40) {
       const group = requestedNames.slice(offset, offset + 40);
-      const search = group.map(name => `name:${name}`).join(' OR ');
+      const search = group.map(name => `name:${JSON.stringify(name)}`).join(' OR ');
       let cursor = null;
       let pages = 0;
       do {
@@ -914,7 +914,7 @@ app.post('/api/shopify/orders-by-id-range', requireShopifySyncSession, async (re
 
         for (const edge of connection.edges || []) {
           const node = edge.node || {};
-          const normalizedName = String(node.name || '').trim().replace(/^#/, '').toUpperCase();
+          const normalizedName = String(node.name || '').trim().replace(/^#/, '').replace(/-/g, '').toUpperCase();
           const match = normalizedName.match(/^([A-Z]+)(\d+)$/);
           if (!match || match[1] !== from.prefix) continue;
           const orderNumber = Number(match[2]);
@@ -940,7 +940,7 @@ app.post('/api/shopify/orders-by-id-range', requireShopifySyncSession, async (re
     }
 
     const orders = [...foundByName.values()].sort((a, b) => {
-      const getNumber = value => Number(String(value || '').replace(/^#?[A-Z]+/i, '')) || 0;
+      const getNumber = value => Number(String(value || '').replace(/^#?[A-Z]+-?/i, '')) || 0;
       return getNumber(a.shopifyOrderId) - getNumber(b.shopifyOrderId);
     });
     console.log(`Order Calling Shopify range ${fromId}–${toId}: ${orders.length} matching orders across ${queryGroups} search group(s).`);
