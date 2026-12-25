@@ -2492,10 +2492,41 @@ async function handleTelegramExpenseUpdate(update) {
 
   if (callback) {
     await telegramCall('answerCallbackQuery', { callback_query_id: callback.id });
-    const selectedCategory = String(callback.data || '').replace(/^expense_cat:/, '');
-    if (!session || session.step !== 'category' || !TELEGRAM_CATEGORIES.includes(selectedCategory)) return;
-    await sessionRef.set({ ...session, category: selectedCategory, step: 'receipt', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-    await telegramSendMessage(chatId, `Category: ${selectedCategory}\nNow upload the bill/receipt photo to complete this expense.`);
+    const callbackData = String(callback.data || '');
+
+    if (callbackData.startsWith('expense_cat:')) {
+      const selectedCategory = callbackData.replace(/^expense_cat:/, '');
+      if (!session || session.step !== 'category' || !TELEGRAM_CATEGORIES.includes(selectedCategory)) return;
+      await sessionRef.set({
+        ...session, category: selectedCategory, step: 'profit_exclusion',
+        updatedAt: FieldValue.serverTimestamp()
+      }, { merge: true });
+      await telegramSendMessage(
+        chatId,
+        'Should this expense be excluded from Net Profit?\n\nExample: stock purchases are deducted from your account balance but excluded from Net Profit.',
+        { inline_keyboard: [[
+          { text: 'Yes — Ignore from Net Profit', callback_data: 'expense_profit:yes' },
+          { text: 'No — Include in Net Profit', callback_data: 'expense_profit:no' }
+        ]] }
+      );
+      return;
+    }
+
+    if (callbackData.startsWith('expense_profit:')) {
+      if (!session || session.step !== 'profit_exclusion') return;
+      const choice = callbackData.replace(/^expense_profit:/, '');
+      if (!['yes', 'no'].includes(choice)) return;
+      const excludeFromProfit = choice === 'yes';
+      await sessionRef.set({
+        ...session, excludeFromProfit, step: 'receipt',
+        updatedAt: FieldValue.serverTimestamp()
+      }, { merge: true });
+      await telegramSendMessage(
+        chatId,
+        `Net Profit: ${excludeFromProfit ? 'Excluded' : 'Included'}\nAccount balance: This expense will still be deducted.\nNow upload the bill/receipt photo to complete this expense.`
+      );
+      return;
+    }
     return;
   }
 
@@ -2569,6 +2600,7 @@ async function handleTelegramExpenseUpdate(update) {
       `Description: ${session.description}`,
       `Amount: ₹${Number(session.amount).toFixed(2)}`,
       `Category: ${session.category}`,
+      `Net Profit: ${session.excludeFromProfit ? 'Excluded' : 'Included'}`,
       `Type: Debit`,
       `Date: ${indiaExpenseDate()}`
     ].join('\n');
@@ -2585,7 +2617,8 @@ async function handleTelegramExpenseUpdate(update) {
       title: String(session.description).trim(),
       category: session.category,
       amount: Number(session.amount),
-      excludeFromProfit: false,
+      // Always affects account balance; this flag controls Net Profit only.
+      excludeFromProfit: session.excludeFromProfit === true,
       isDebt: false,
       debtSettled: false,
       txType: 'Debit',
