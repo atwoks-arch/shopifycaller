@@ -2460,16 +2460,21 @@ function indiaExpenseDate() {
   return `${values.year}-${values.month}-${values.day}`;
 }
 
-async function nextExpenseReference(description) {
-  const slug = expenseReferenceSlug(description);
-  const counterRef = trackingDb.collection('expenseReferenceCounters').doc(slug.toLowerCase());
+async function nextExpenseReference() {
+  // Shared by Telegram and the Expenses dashboard. Four digits are reserved
+  // atomically so simultaneous entries cannot receive the same reference.
+  const counterRef = trackingDb.collection('expenseReferenceCounters').doc('globalFourDigit');
   const nextNumber = await trackingDb.runTransaction(async transaction => {
     const snapshot = await transaction.get(counterRef);
-    const next = Number(snapshot.exists ? snapshot.data().lastNumber || 0 : 0) + 1;
-    transaction.set(counterRef, { slug, lastNumber: next, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    const storedNumber = Number(snapshot.exists ? snapshot.data().lastNumber || 0 : 0);
+    if (storedNumber >= 9999) {
+      throw new Error('The four-digit expense reference range (0001-9999) is full.');
+    }
+    const next = storedNumber + 1;
+    transaction.set(counterRef, { lastNumber: next, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
     return next;
   });
-  return `${slug}-${String(nextNumber).padStart(4, '0')}`;
+  return String(nextNumber).padStart(4, '0');
 }
 
 async function getTelegramSession(chatId, userId) {
@@ -2594,7 +2599,7 @@ async function handleTelegramExpenseUpdate(update) {
     }
 
     const photo = photos[photos.length - 1];
-    const referenceId = await nextExpenseReference(session.description);
+    const referenceId = await nextExpenseReference();
     const caption = [
       `🧾 ${referenceId}`,
       `Description: ${session.description}`,
