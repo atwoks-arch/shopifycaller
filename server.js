@@ -2682,6 +2682,205 @@ async function registerTelegramWebhook() {
 }
 
 // ============================================================
+// DAILY TELEGRAM BUSINESS REPORT — 10:00 AM ASIA/KOLKATA
+// ============================================================
+// Orders are read from the existing atwokcaller database (`db`).
+// Expenses and the duplicate-send guard are read from atwokfundtracking (`trackingDb`).
+// The report sent each morning covers the previous calendar day in India.
+
+function getIndiaDateString(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+function getPreviousIndiaDateString(date = new Date()) {
+  return getIndiaDateString(new Date(date.getTime() - 24 * 60 * 60 * 1000));
+}
+
+function getIndiaDayUtcBounds(dateString) {
+  // ISO timestamps for midnight-to-midnight Asia/Kolkata.
+  const start = new Date(`${dateString}T00:00:00+05:30`);
+  const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
+  return { startIso: start.toISOString(), endIso: end.toISOString() };
+}
+
+function formatReportRupees(value) {
+  return `₹${Number(value || 0).toLocaleString('en-IN', {
+    maximumFractionDigits: 2
+  })}`;
+}
+
+async function generateDailyBusinessReport(reportDate) {
+  if (!db || !trackingDb) throw new Error('Both Caller and Tracking Firebase databases must be connected.');
+  if (!telegramBotToken || !telegramGroupChatId) throw new Error('Telegram bot token or group chat ID is missing.');
+
+  const { startIso, endIso } = getIndiaDayUtcBounds(reportDate);
+
+  // Orders belong to atwokcaller. createdAt is stored as an ISO timestamp
+  // by the Shopify webhook and manual sync routes in this server.
+  const ordersSnapshot = await db.collection('orders')
+    .where('createdAt', '>=', startIso)
+    .where('createdAt', '<', endIso)
+    .get();
+
+  const totalOrders = ordersSnapshot.size;
+  const confirmedOrders = ordersSnapshot.docs.reduce((count, doc) => {
+    return count + (String(doc.data()?.status || '') === 'Confirmed' ? 1 : 0);
+  }, 0);
+  const notConfirmedOrders = totalOrders - confirmedOrders;
+  const confirmationRate = totalOrders > 0
+    ? ((confirmedOrders / totalOrders) * 100).toFixed(1)
+    : '0.0';
+
+  // Expenses use a YYYY-MM-DD date field in atwokfundtracking.
+  const expensesSnapshot = await trackingDb.collection('expenses')
+    .where('date', '==', reportDate)
+    .get();
+
+  const debitExpenses = expensesSnapshot.docs
+    .map(doc => doc.data() || {})
+    .filter(expense => String(expense.txType || 'Debit') === 'Debit');
+
+  const totalExpenses = debitExpenses.reduce((sum, expense) => sum + (Number(expense.amount) || 0), 0);
+  const excludedFromProfit = debitExpenses
+    .filter(expense => expense.excludeFromProfit === true)
+    .reduce((sum, expense) => sum + (Number(expense.amount) || 0), 0);
+  const includedInProfit = totalExpenses - excludedFromProfit;
+
+  const categoryTotals = new Map();
+  for (const expense of debitExpenses) {
+    const category = String(expense.category || 'Others');
+    categoryTotals.set(category, (categoryTotals.get(category) || 0) + (Number(expense.amount) || 0));
+  }
+
+  const categoryLines = categoryTotals.size
+    ? [...categoryTotals.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .map(([category, amount]) => `• ${category}: ${formatReportRupees(amount)}`)
+    : ['• No expenses recorded'];
+
+  const formattedDate = new Date(`${reportDate}T00:00:00+05:30`).toLocaleDateString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric'
+  });
+
+  const summary = totalOrders === 0 && totalExpenses === 0
+    ? 'No orders or expenses were recorded yesterday.'
+    : `${confirmedOrders} of ${totalOrders} orders confirmed; ${formatReportRupees(totalExpenses)} total expenses recorded.`;
+
+  const message = [
+    `📊 ATWOK — DAILY BUSINESS REPORT`,
+    `Report date: ${getIndiaDateString()}`,
+    `Data period: ${formattedDate} (yesterday)`,
+    '',
+    '🛍️ ORDERS',
+    `• Total orders: ${totalOrders}`,
+    `• Confirmed: ${confirmedOrders}`,
+    `• Not confirmed: ${notConfirmedOrders}`,
+    `• Confirmation rate: ${confirmationRate}%`,
+    '',
+    '💸 EXPENSES',
+    `• Total expenses: ${formatReportRupees(totalExpenses)}`,
+    ...categoryLines,
+    '',
+    '📒 NET PROFIT BREAKDOWN',
+    `• Included in Net Profit: ${formatReportRupees(includedInProfit)}`,
+    `• Excluded from Net Profit: ${formatReportRupees(excludedFromProfit)}`,
+    '',
+    `📝 SUMMARY`,
+    summary
+  ].join('\n');
+
+  return message;
+}
+
+let dailyBusinessReportCheckRunning = false;
+
+async function runDailyBusinessReportCheck() {
+  if (dailyBusinessReportCheckRunning) return;
+  dailyBusinessReportCheckRunning = true;
+
+  try {
+    if (!trackingDb || !telegramBotToken || !telegramGroupChatId) return;
+
+    const now = new Date();
+    const indiaTimeParts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Kolkata',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23'
+    }).formatToParts(now);
+    const timeValues = Object.fromEntries(indiaTimeParts.map(part => [part.type, part.value]));
+    const hour = Number(timeValues.hour);
+    const minute = Number(timeValues.minute);
+
+    // Run from 10:00 AM onward if the server starts late or restarts.
+    // The Firestore report document ensures only one successful send per day.
+    if (hour < 10) return;
+
+    const today = getIndiaDateString(now);
+    const reportDate = getPreviousIndiaDateString(now);
+    const reportRef = trackingDb.collection('dailyBusinessReports').doc(today);
+    const leaseDurationMs = 10 * 60 * 1000;
+
+    const claimed = await trackingDb.runTransaction(async transaction => {
+      const snapshot = await transaction.get(reportRef);
+      const data = snapshot.exists ? snapshot.data() || {} : {};
+      if (data.status === 'sent') return false;
+
+      const leaseUntilMs = Number(data.leaseUntilMs || 0);
+      if (data.status === 'sending' && leaseUntilMs > Date.now()) return false;
+
+      transaction.set(reportRef, {
+        status: 'sending',
+        reportDate,
+        leaseUntilMs: Date.now() + leaseDurationMs,
+        updatedAt: FieldValue.serverTimestamp()
+      }, { merge: true });
+      return true;
+    });
+
+    if (!claimed) return;
+
+    try {
+      const reportMessage = await generateDailyBusinessReport(reportDate);
+      await telegramSendMessage(telegramGroupChatId, reportMessage);
+      await reportRef.set({
+        status: 'sent',
+        reportDate,
+        sentAt: FieldValue.serverTimestamp(),
+        leaseUntilMs: 0,
+        lastError: ''
+      }, { merge: true });
+      console.log(`✅ Daily Telegram business report sent for ${reportDate}.`);
+    } catch (error) {
+      await reportRef.set({
+        status: 'failed',
+        leaseUntilMs: 0,
+        lastError: String(error?.message || error).slice(0, 500),
+        updatedAt: FieldValue.serverTimestamp()
+      }, { merge: true }).catch(() => {});
+      throw error;
+    }
+  } catch (error) {
+    console.error('❌ Daily Telegram business report failed:', error?.response?.data || error?.message || error);
+  } finally {
+    dailyBusinessReportCheckRunning = false;
+  }
+}
+
+// Check once per minute. This uses Node's built-in timer; no new npm package is required.
+setInterval(runDailyBusinessReportCheck, 60 * 1000);
+
+// ============================================================
 // SERVER START
 // ============================================================
 
@@ -2692,4 +2891,5 @@ app.listen(PORT, () => {
   console.log(`🩺 ATWOK API build: ${ATWOK_API_BUILD}`);
   console.log('📲 WhatsApp tracking route: POST /api/whatsapp/tracking/send');
   registerTelegramWebhook();
+  runDailyBusinessReportCheck();
 });
