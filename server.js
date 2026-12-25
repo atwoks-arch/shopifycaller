@@ -2483,6 +2483,89 @@ async function getTelegramSession(chatId, userId) {
   return { ref, data: snapshot.exists ? snapshot.data() : null };
 }
 
+function telegramMoney(value) {
+  return `₹${(Number(value) || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function indiaDateParts(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit'
+  }).formatToParts(date);
+  return Object.fromEntries(parts.map(part => [part.type, part.value]));
+}
+
+function expenseCreatedMillis(expense) {
+  const value = expense.createdAt;
+  if (value && typeof value.toMillis === 'function') return value.toMillis();
+  if (value && typeof value._seconds === 'number') return value._seconds * 1000;
+  const parsed = Date.parse(value || `${expense.date || ''}T00:00:00+05:30`);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+async function handleTelegramFinanceCommand(chatId, command) {
+  const snapshot = await trackingDb.collection('expenses').get();
+  const expenses = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+  const today = indiaExpenseDate();
+  const dateParts = indiaDateParts();
+  const monthPrefix = `${dateParts.year}-${dateParts.month}`;
+  const debits = expenses.filter(item => item.txType !== 'Credit');
+  const credits = expenses.filter(item => item.txType === 'Credit');
+  const totalDebit = debits.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+  const totalCredit = credits.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+  const balance = totalCredit - totalDebit;
+
+  if (command === '/balance') {
+    const included = debits.filter(item => item.excludeFromProfit !== true).reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+    const excluded = debits.filter(item => item.excludeFromProfit === true).reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+    await telegramSendMessage(chatId, [
+      '💰 ATWOK ACCOUNT BALANCE',
+      `Current Balance: ${telegramMoney(balance)}`,
+      '',
+      `Total Credit: ${telegramMoney(totalCredit)}`,
+      `Total Debit: ${telegramMoney(totalDebit)}`,
+      `Included expenses: ${telegramMoney(included)}`,
+      `Excluded from Net Profit: ${telegramMoney(excluded)}`,
+      '',
+      'Balance = Total Credit − Total Debit'
+    ].join('\n'));
+    return;
+  }
+
+  if (command === '/today' || command === '/month') {
+    const selected = expenses.filter(item => command === '/today' ? item.date === today : String(item.date || '').startsWith(monthPrefix));
+    const income = selected.filter(item => item.txType === 'Credit').reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+    const expenseItems = selected.filter(item => item.txType !== 'Credit');
+    const spent = expenseItems.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+    const included = expenseItems.filter(item => item.excludeFromProfit !== true).reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+    const excluded = expenseItems.filter(item => item.excludeFromProfit === true).reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+    const label = command === '/today' ? today : monthPrefix;
+    await telegramSendMessage(chatId, [
+      command === '/today' ? `📅 TODAY'S FINANCES — ${label}` : `📊 MONTHLY FINANCES — ${label}`,
+      `Transactions: ${selected.length}`,
+      `Income received: ${telegramMoney(income)}`,
+      `Total spent: ${telegramMoney(spent)}`,
+      `Included expenses: ${telegramMoney(included)}`,
+      `Excluded from Net Profit: ${telegramMoney(excluded)}`,
+      `Net cash movement: ${telegramMoney(income - spent)}`
+    ].join('\n'));
+    return;
+  }
+
+  if (command === '/expenses') {
+    const recent = expenses.sort((a, b) => expenseCreatedMillis(b) - expenseCreatedMillis(a)).slice(0, 10);
+    if (!recent.length) {
+      await telegramSendMessage(chatId, '🧾 No expenses found yet.');
+      return;
+    }
+    const lines = recent.map(item => {
+      const type = item.txType === 'Credit' ? 'CREDIT' : 'DEBIT';
+      const ref = item.referenceId ? ` [${item.referenceId}]` : '';
+      return `${type}${ref} · ${telegramMoney(item.amount)} · ${item.title || 'Untitled'}\n${item.category || 'Uncategorised'} · ${item.date || 'No date'}`;
+    });
+    await telegramSendMessage(chatId, `🧾 RECENT TRANSACTIONS (LAST ${recent.length})\n\n${lines.join('\n\n')}`);
+  }
+}
+
 async function handleTelegramExpenseUpdate(update) {
   const callback = update.callback_query;
   const message = update.message || callback?.message;
@@ -2536,6 +2619,11 @@ async function handleTelegramExpenseUpdate(update) {
   }
 
   const textValue = String(message.text || '').trim();
+  const command = textValue.split(/\s+/)[0].toLowerCase().replace(/@[^@]+$/, '');
+  if (['/balance', '/today', '/month', '/expenses'].includes(command)) {
+    await handleTelegramFinanceCommand(chatId, command);
+    return;
+  }
   if (textValue === '/cancel') {
     await sessionRef.delete();
     await telegramSendMessage(chatId, 'Expense entry cancelled. Send an amount whenever you are ready.');
