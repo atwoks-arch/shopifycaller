@@ -38,7 +38,7 @@ app.get('/api/health', (req, res) => {
     success: true,
     service: 'ATWOK Backend',
     build: ATWOK_API_BUILD,
-    trackingWhatsAppRoute: 'POST /api/whatsapp/tracking/send', rtoWhatsAppRoute: 'POST /api/whatsapp/rto/send', automationRoutes: true
+    trackingWhatsAppRoute: 'POST /api/whatsapp/tracking/send', rtoWhatsAppRoute: 'POST /api/whatsapp/rto/send', automationRoutes: true, trackingFirebaseReady, telegramExpenseCaptureConfigured: telegramConfigured()
   });
 });
 
@@ -2378,6 +2378,277 @@ app.post('/api/whatsapp/rto/send', requireWhatsAppHubSession, async (req, res) =
 });
 
 // ============================================================
+// SECOND FIREBASE PROJECT + TELEGRAM EXPENSE CAPTURE
+// ============================================================
+// Existing `db` above remains connected to atwokcaller. Telegram expenses
+// use ONLY the separately configured atwokfundtracking project below.
+// The Telegram integration stays disabled until its dedicated credential is
+// configured, so it can never accidentally write into the Caller database.
+
+let trackingDb = null;
+let trackingFirebaseReady = false;
+try {
+  const trackingServiceAccountJson = process.env.FIREBASE_TRACKING_SERVICE_ACCOUNT_JSON;
+  if (trackingServiceAccountJson) {
+    const trackingServiceAccount = JSON.parse(trackingServiceAccountJson);
+    if (trackingServiceAccount.project_id !== 'atwokfundtracking') {
+      throw new Error('Tracking service account must belong to atwokfundtracking.');
+    }
+    const existingTrackingApp = getApps().find(firebaseApp => firebaseApp.name === 'atwok-fundtracking');
+    const trackingApp = existingTrackingApp || initializeApp({
+      credential: cert(trackingServiceAccount),
+      projectId: 'atwokfundtracking'
+    }, 'atwok-fundtracking');
+    trackingDb = getFirestore(trackingApp);
+    trackingFirebaseReady = true;
+    console.log('✅ Tracking Firebase connected: atwokfundtracking');
+  } else {
+    console.warn('⚠️ Tracking Firebase is not configured. Telegram expense capture is disabled.');
+  }
+} catch (error) {
+  trackingDb = null;
+  trackingFirebaseReady = false;
+  console.error('❌ Tracking Firebase initialization failed:', error.message);
+}
+
+const TELEGRAM_API = 'https://api.telegram.org';
+const TELEGRAM_CATEGORIES = ['Food', 'Ads', 'Shipping', 'Rent & Maintenance', 'Products', 'Others'];
+const telegramBotToken = process.env.TELEGRAM_BOT_TOKEN || '';
+const telegramGroupChatId = process.env.TELEGRAM_CHAT_ID || '';
+const telegramWebhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET || '';
+const telegramAllowedUserIds = new Set(
+  String(process.env.TELEGRAM_ALLOWED_USER_IDS || '1891207023')
+    .split(',').map(value => value.trim()).filter(Boolean)
+);
+
+function telegramConfigured() {
+  return Boolean(trackingDb && telegramBotToken && telegramGroupChatId && telegramWebhookSecret);
+}
+
+async function telegramCall(method, payload) {
+  if (!telegramBotToken) throw new Error('TELEGRAM_BOT_TOKEN is not configured.');
+  const response = await axios.post(`${TELEGRAM_API}/bot${telegramBotToken}/${method}`, payload, { timeout: 20000 });
+  if (!response.data?.ok) throw new Error(response.data?.description || `Telegram ${method} failed.`);
+  return response.data.result;
+}
+
+async function telegramSendMessage(chatId, text, replyMarkup) {
+  const payload = { chat_id: chatId, text };
+  if (replyMarkup) payload.reply_markup = replyMarkup;
+  return telegramCall('sendMessage', payload);
+}
+
+function telegramSessionId(chatId, userId) {
+  return `${String(chatId).replace(/[^0-9-]/g, '_')}_${String(userId).replace(/[^0-9]/g, '')}`;
+}
+
+function expenseReferenceSlug(description) {
+  const slug = String(description || 'Expense')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 24);
+  return slug || 'Expense';
+}
+
+function indiaExpenseDate() {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit'
+  }).formatToParts(new Date());
+  const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+async function nextExpenseReference(description) {
+  const slug = expenseReferenceSlug(description);
+  const counterRef = trackingDb.collection('expenseReferenceCounters').doc(slug.toLowerCase());
+  const nextNumber = await trackingDb.runTransaction(async transaction => {
+    const snapshot = await transaction.get(counterRef);
+    const next = Number(snapshot.exists ? snapshot.data().lastNumber || 0 : 0) + 1;
+    transaction.set(counterRef, { slug, lastNumber: next, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    return next;
+  });
+  return `${slug}-${String(nextNumber).padStart(4, '0')}`;
+}
+
+async function getTelegramSession(chatId, userId) {
+  const ref = trackingDb.collection('telegramExpenseSessions').doc(telegramSessionId(chatId, userId));
+  const snapshot = await ref.get();
+  return { ref, data: snapshot.exists ? snapshot.data() : null };
+}
+
+async function handleTelegramExpenseUpdate(update) {
+  const callback = update.callback_query;
+  const message = update.message || callback?.message;
+  const sender = callback?.from || update.message?.from;
+  if (!message || !sender || !telegramAllowedUserIds.has(String(sender.id))) return;
+
+  const chatId = message.chat.id;
+  const userId = sender.id;
+  const sessionResult = await getTelegramSession(chatId, userId);
+  const sessionRef = sessionResult.ref;
+  let session = sessionResult.data || null;
+
+  if (callback) {
+    await telegramCall('answerCallbackQuery', { callback_query_id: callback.id });
+    const selectedCategory = String(callback.data || '').replace(/^expense_cat:/, '');
+    if (!session || session.step !== 'category' || !TELEGRAM_CATEGORIES.includes(selectedCategory)) return;
+    await sessionRef.set({ ...session, category: selectedCategory, step: 'receipt', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    await telegramSendMessage(chatId, `Category: ${selectedCategory}\nNow upload the bill/receipt photo to complete this expense.`);
+    return;
+  }
+
+  const textValue = String(message.text || '').trim();
+  if (textValue === '/cancel') {
+    await sessionRef.delete();
+    await telegramSendMessage(chatId, 'Expense entry cancelled. Send an amount whenever you are ready.');
+    return;
+  }
+  if (textValue === '/expense' || (!session && /^\d+(?:\.\d{1,2})?$/.test(textValue))) {
+    const amountText = textValue === '/expense' ? '' : textValue;
+    if (!amountText) {
+      await telegramSendMessage(chatId, 'Send the expense amount (numbers only), for example: 250');
+      await sessionRef.set({ step: 'amount', updatedAt: FieldValue.serverTimestamp() });
+      return;
+    }
+    const amount = Number(amountText);
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 100000000) {
+      await telegramSendMessage(chatId, 'Please send a valid amount greater than zero.');
+      return;
+    }
+    session = { amount, step: 'description', createdAt: FieldValue.serverTimestamp() };
+    await sessionRef.set(session);
+    await telegramSendMessage(chatId, `Amount: ₹${amount.toFixed(2)}\nWhat is this expense for? Send a short description.`);
+    return;
+  }
+
+  if (!session) {
+    await telegramSendMessage(chatId, 'To add an expense, send an amount (example: 250) or type /expense.');
+    return;
+  }
+
+  if (session.step === 'amount') {
+    const amount = Number(textValue);
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 100000000) {
+      await telegramSendMessage(chatId, 'Please send a valid amount, for example: 250');
+      return;
+    }
+    await sessionRef.set({ ...session, amount, step: 'description', updatedAt: FieldValue.serverTimestamp() });
+    await telegramSendMessage(chatId, `Amount: ₹${amount.toFixed(2)}\nWhat is this expense for?`);
+    return;
+  }
+
+  if (session.step === 'description') {
+    if (!textValue || textValue.length > 120) {
+      await telegramSendMessage(chatId, 'Please send a short description (maximum 120 characters).');
+      return;
+    }
+    await sessionRef.set({ ...session, description: textValue, step: 'category', updatedAt: FieldValue.serverTimestamp() });
+    const keyboard = [];
+    for (let i = 0; i < TELEGRAM_CATEGORIES.length; i += 2) {
+      keyboard.push(TELEGRAM_CATEGORIES.slice(i, i + 2).map(category => ({
+        text: category, callback_data: `expense_cat:${category}`
+      })));
+    }
+    await telegramSendMessage(chatId, 'Choose the expense category:', { inline_keyboard: keyboard });
+    return;
+  }
+
+  if (session.step === 'receipt') {
+    const photos = message.photo;
+    if (!Array.isArray(photos) || !photos.length) {
+      await telegramSendMessage(chatId, 'Please upload the bill/receipt as a photo. The expense is saved only after the receipt is received.');
+      return;
+    }
+
+    const photo = photos[photos.length - 1];
+    const referenceId = await nextExpenseReference(session.description);
+    const caption = [
+      `🧾 ${referenceId}`,
+      `Description: ${session.description}`,
+      `Amount: ₹${Number(session.amount).toFixed(2)}`,
+      `Category: ${session.category}`,
+      `Type: Debit`,
+      `Date: ${indiaExpenseDate()}`
+    ].join('\n');
+
+    // First post the receipt and its reference to the configured group.
+    const forwarded = await telegramCall('sendPhoto', {
+      chat_id: telegramGroupChatId,
+      photo: photo.file_id,
+      caption
+    });
+
+    // Only after Telegram confirms the receipt post do we create the expense.
+    const expense = {
+      title: String(session.description).trim(),
+      category: session.category,
+      amount: Number(session.amount),
+      excludeFromProfit: false,
+      isDebt: false,
+      debtSettled: false,
+      txType: 'Debit',
+      date: indiaExpenseDate(),
+      referenceId,
+      source: 'telegram',
+      telegramUserId: String(userId),
+      receiptFileId: photo.file_id,
+      receiptMessageId: String(forwarded.message_id),
+      receiptChatId: String(telegramGroupChatId),
+      createdAt: FieldValue.serverTimestamp()
+    };
+    await trackingDb.collection('expenses').add(expense);
+    await sessionRef.delete();
+    await telegramSendMessage(chatId, `✅ Expense saved!\nReference: ${referenceId}\n₹${Number(session.amount).toFixed(2)} · ${session.description}\nCategory: ${session.category}`);
+    return;
+  }
+}
+
+app.post('/api/telegram/webhook', async (req, res) => {
+  if (!telegramConfigured()) {
+    return res.status(503).json({ success: false, message: 'Telegram expense capture is not configured. Check Tracking Firebase and Telegram environment variables.' });
+  }
+  if (req.get('X-Telegram-Bot-Api-Secret-Token') !== telegramWebhookSecret) {
+    return res.status(401).json({ success: false, message: 'Unauthorized webhook request.' });
+  }
+  const update = req.body || {};
+  const updateId = update.update_id;
+  if (updateId === undefined || updateId === null) return res.status(200).json({ success: true, ignored: true });
+  const processedRef = trackingDb.collection('telegramProcessedUpdates').doc(String(updateId));
+  try {
+    const existing = await processedRef.get();
+    if (existing.exists && existing.data()?.status === 'done') return res.status(200).json({ success: true, duplicate: true });
+    await processedRef.set({ status: 'processing', updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    await handleTelegramExpenseUpdate(update);
+    await processedRef.set({ status: 'done', processedAt: FieldValue.serverTimestamp() }, { merge: true });
+    return res.status(200).json({ success: true });
+  } catch (error) {
+    await processedRef.set({ status: 'failed', error: String(error.message || error).slice(0, 500), updatedAt: FieldValue.serverTimestamp() }, { merge: true }).catch(() => {});
+    console.error('Telegram expense update failed:', error?.response?.data || error?.message || error);
+    return res.status(500).json({ success: false, message: 'Telegram update could not be processed.' });
+  }
+});
+
+// Register the webhook automatically after deployment once every required
+// secret/credential is present. No polling/getUpdates is used alongside it.
+async function registerTelegramWebhook() {
+  const publicBaseUrl = String(process.env.TELEGRAM_WEBHOOK_URL || 'https://shopifycaller.onrender.com').replace(/\/$/, '');
+  if (!telegramConfigured()) return;
+  try {
+    await telegramCall('setWebhook', {
+      url: `${publicBaseUrl}/api/telegram/webhook`,
+      secret_token: telegramWebhookSecret,
+      allowed_updates: ['message', 'callback_query'],
+      drop_pending_updates: false
+    });
+    console.log('✅ Telegram expense webhook registered.');
+  } catch (error) {
+    console.error('❌ Telegram webhook registration failed:', error?.response?.data || error?.message || error);
+  }
+}
+
+// ============================================================
 // SERVER START
 // ============================================================
 
@@ -2387,4 +2658,5 @@ app.listen(PORT, () => {
   console.log(`🚀 ATWOK Backend running on port ${PORT}`);
   console.log(`🩺 ATWOK API build: ${ATWOK_API_BUILD}`);
   console.log('📲 WhatsApp tracking route: POST /api/whatsapp/tracking/send');
+  registerTelegramWebhook();
 });
