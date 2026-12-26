@@ -836,6 +836,92 @@ app.post('/api/meta/whatsapp/send-text', requireWhatsAppHubSessionOnly, async (r
 });
 
 
+// ============================================================
+// META WHATSAPP CLOUD API — BUSINESS PROFILE
+// Uses the same secure ATWOK Hub session as the Meta send route.
+// This route is independent of the retired WACRM integration.
+// ============================================================
+const META_WHATSAPP_PROFILE_FIELDS = 'about,address,description,email,profile_picture_url,websites,vertical';
+
+app.get('/api/meta/whatsapp/business-profile', requireWhatsAppHubSessionOnly, async (req, res) => {
+  try {
+    if (!META_WHATSAPP_ACCESS_TOKEN || !META_WHATSAPP_PHONE_NUMBER_ID) {
+      return res.status(503).json({ success: false, message: 'Meta WhatsApp is not configured. Check the Meta access token and phone number ID in Render.' });
+    }
+    const graphVersion = META_GRAPH_API_VERSION.replace(/^\/+|\/+$/g, '');
+    const endpoint = `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(META_WHATSAPP_PHONE_NUMBER_ID)}/whatsapp_business_profile`;
+    const response = await axios.get(endpoint, {
+      params: { fields: META_WHATSAPP_PROFILE_FIELDS },
+      headers: { Authorization: `Bearer ${META_WHATSAPP_ACCESS_TOKEN}` },
+      timeout: 30000
+    });
+    const profile = Array.isArray(response.data?.data) ? (response.data.data[0] || {}) : (response.data || {});
+    return res.json({ success: true, profile });
+  } catch (error) {
+    const metaError = error.response?.data?.error;
+    console.error('Meta WhatsApp business profile lookup failed:', metaError || error.message || error);
+    return res.status(Number(error.response?.status) || 502).json({
+      success: false,
+      message: metaError?.message || 'Could not load the Meta WhatsApp business profile.',
+      code: metaError?.code || null
+    });
+  }
+});
+
+app.post('/api/meta/whatsapp/business-profile', requireWhatsAppHubSessionOnly, async (req, res) => {
+  try {
+    if (!META_WHATSAPP_ACCESS_TOKEN || !META_WHATSAPP_PHONE_NUMBER_ID) {
+      return res.status(503).json({ success: false, message: 'Meta WhatsApp is not configured. Check the Meta access token and phone number ID in Render.' });
+    }
+    const body = req.body || {};
+    const profile = { messaging_product: 'whatsapp' };
+    const limits = { about: 139, address: 256, description: 512, email: 128, vertical: 128 };
+    for (const [field, max] of Object.entries(limits)) {
+      if (body[field] !== undefined) {
+        const value = String(body[field] ?? '').trim();
+        if (value.length > max) return res.status(400).json({ success: false, message: `${field} must be ${max} characters or fewer.` });
+        if (field === 'email' && value && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) {
+          return res.status(400).json({ success: false, message: 'Enter a valid business email address.' });
+        }
+        profile[field] = value;
+      }
+    }
+    if (body.websites !== undefined) {
+      if (!Array.isArray(body.websites)) return res.status(400).json({ success: false, message: 'websites must be an array of URLs.' });
+      const websites = body.websites.map(value => String(value || '').trim()).filter(Boolean);
+      if (websites.length > 2) return res.status(400).json({ success: false, message: 'You can add up to 2 website URLs.' });
+      for (const website of websites) {
+        if (website.length > 256 || !/^https?:\/\//i.test(website)) {
+          return res.status(400).json({ success: false, message: 'Each website must be a valid http:// or https:// URL of 256 characters or fewer.' });
+        }
+      }
+      profile.websites = websites;
+    }
+    if (Object.keys(profile).length === 1) return res.status(400).json({ success: false, message: 'Provide at least one business profile field to update.' });
+
+    const graphVersion = META_GRAPH_API_VERSION.replace(/^\/+|\/+$/g, '');
+    const endpoint = `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(META_WHATSAPP_PHONE_NUMBER_ID)}/whatsapp_business_profile`;
+    const response = await axios.post(endpoint, profile, {
+      headers: {
+        Authorization: `Bearer ${META_WHATSAPP_ACCESS_TOKEN}`,
+        'Content-Type': 'application/json'
+      },
+      timeout: 30000
+    });
+    return res.json({ success: true, result: response.data, message: 'Business profile update accepted by Meta.' });
+  } catch (error) {
+    const metaError = error.response?.data?.error;
+    console.error('Meta WhatsApp business profile update failed:', metaError || error.message || error);
+    return res.status(Number(error.response?.status) || 502).json({
+      success: false,
+      message: metaError?.message || 'Could not update the Meta WhatsApp business profile.',
+      code: metaError?.code || null,
+      errorSubcode: metaError?.error_subcode || null
+    });
+  }
+});
+
+
 app.get('/api/whatsapp/automation-control', requireWhatsAppHubSession, async (req, res) => {
   try { return res.json({ success: true, control: await getWhatsAppAutomationControl(), minimumGapMs: WHATSAPP_GLOBAL_GAP_MS, backlogExtraMs: WHATSAPP_BACKLOG_EXTRA_MS }); }
   catch (error) { return res.status(500).json({ success: false, message: error.message || 'Could not load WhatsApp control.' }); }
