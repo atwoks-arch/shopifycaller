@@ -57,6 +57,105 @@ if (!getApps().length) {
 const db = getFirestore();
 
 // ============================================================
+// META WHATSAPP CLOUD API WEBHOOK
+// ============================================================
+// GET: Meta webhook verification handshake.
+// POST: Verify Meta's signature and acknowledge incoming WhatsApp events.
+const META_WHATSAPP_VERIFY_TOKEN = process.env.META_WHATSAPP_VERIFY_TOKEN || '';
+const META_APP_SECRET = process.env.META_APP_SECRET || '';
+
+app.get('/api/meta/whatsapp/webhook', (req, res) => {
+  const mode = req.query['hub.mode'];
+  const token = req.query['hub.verify_token'];
+  const challenge = req.query['hub.challenge'];
+
+  if (!META_WHATSAPP_VERIFY_TOKEN) {
+    console.error('META_WHATSAPP_VERIFY_TOKEN is missing; Meta webhook verification cannot complete.');
+    return res.status(503).send('Webhook verification token is not configured.');
+  }
+
+  if (mode === 'subscribe' && safeStringEqual(token, META_WHATSAPP_VERIFY_TOKEN) && challenge !== undefined) {
+    console.log('Meta WhatsApp webhook verification successful.');
+    return res.status(200).type('text/plain').send(String(challenge));
+  }
+
+  console.warn('Meta WhatsApp webhook verification rejected: mode/token mismatch.');
+  return res.sendStatus(403);
+});
+
+app.post('/api/meta/whatsapp/webhook', async (req, res) => {
+  try {
+    if (!META_APP_SECRET) {
+      console.error('META_APP_SECRET is missing; Meta webhook signature verification is disabled.');
+      return res.status(503).send('Webhook app secret is not configured.');
+    }
+
+    const signature = String(req.get('x-hub-signature-256') || '').trim();
+    if (!signature.startsWith('sha256=') || !req.rawBody) {
+      return res.status(401).send('Missing or invalid webhook signature.');
+    }
+
+    const suppliedDigest = signature.slice('sha256='.length);
+    const expectedDigest = crypto
+      .createHmac('sha256', META_APP_SECRET)
+      .update(req.rawBody)
+      .digest('hex');
+
+    if (!safeStringEqual(suppliedDigest, expectedDigest)) {
+      console.warn('Rejected Meta WhatsApp webhook with invalid signature.');
+      return res.status(401).send('Invalid webhook signature.');
+    }
+
+    const body = req.body || {};
+    if (body.object !== 'whatsapp_business_account') {
+      return res.status(404).send('Unsupported webhook object.');
+    }
+
+    // Persist incoming message and status events independently for diagnostics
+    // and future automation. Keep the existing WACRM queue and routes untouched.
+    const entries = Array.isArray(body.entry) ? body.entry : [];
+    const writes = [];
+
+    for (const entry of entries) {
+      const changes = Array.isArray(entry.changes) ? entry.changes : [];
+      for (const change of changes) {
+        const value = change.value || {};
+        const messages = Array.isArray(value.messages) ? value.messages : [];
+        const statuses = Array.isArray(value.statuses) ? value.statuses : [];
+
+        for (const message of messages) {
+          writes.push(db.collection('metaWhatsAppMessages').add({
+            message,
+            metadata: value.metadata || null,
+            contacts: value.contacts || [],
+            phoneNumberId: value.metadata?.phone_number_id || '',
+            wabaId: entry.id || '',
+            receivedAt: FieldValue.serverTimestamp()
+          }));
+        }
+
+        for (const status of statuses) {
+          writes.push(db.collection('metaWhatsAppStatuses').add({
+            status,
+            phoneNumberId: value.metadata?.phone_number_id || '',
+            wabaId: entry.id || '',
+            receivedAt: FieldValue.serverTimestamp()
+          }));
+        }
+      }
+    }
+
+    if (writes.length) await Promise.all(writes);
+    console.log(`Meta WhatsApp webhook received: ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}, ${writes.length} event(s).`);
+    return res.sendStatus(200);
+  } catch (error) {
+    console.error('Meta WhatsApp webhook handler failed:', error?.message || error);
+    return res.sendStatus(500);
+  }
+});
+
+
+// ============================================================
 // FIREBASE ORDER UPSERT
 // ============================================================
 
