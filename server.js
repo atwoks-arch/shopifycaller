@@ -8,7 +8,7 @@ const {
   cert,
   getApps
 } = require('firebase-admin/app');
- 
+
 const {
   getFirestore,
   FieldValue
@@ -2416,6 +2416,7 @@ const TELEGRAM_CATEGORIES = ['Food', 'Ads', 'Shipping', 'Rent & Maintenance', 'P
 const telegramBotToken = process.env.TELEGRAM_BOT_TOKEN || '';
 const telegramGroupChatId = process.env.TELEGRAM_CHAT_ID || '';
 const telegramWebhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET || '';
+const telegramWebhookAdminSecret = process.env.TELEGRAM_WEBHOOK_ADMIN_SECRET || '';
 const telegramAllowedUserIds = new Set(
   String(process.env.TELEGRAM_ALLOWED_USER_IDS || '1891207023')
     .split(',').map(value => value.trim()).filter(Boolean)
@@ -2460,21 +2461,16 @@ function indiaExpenseDate() {
   return `${values.year}-${values.month}-${values.day}`;
 }
 
-async function nextExpenseReference() {
-  // Shared by Telegram and the Expenses dashboard. Four digits are reserved
-  // atomically so simultaneous entries cannot receive the same reference.
-  const counterRef = trackingDb.collection('expenseReferenceCounters').doc('globalFourDigit');
+async function nextExpenseReference(description) {
+  const slug = expenseReferenceSlug(description);
+  const counterRef = trackingDb.collection('expenseReferenceCounters').doc(slug.toLowerCase());
   const nextNumber = await trackingDb.runTransaction(async transaction => {
     const snapshot = await transaction.get(counterRef);
-    const storedNumber = Number(snapshot.exists ? snapshot.data().lastNumber || 0 : 0);
-    if (storedNumber >= 9999) {
-      throw new Error('The four-digit expense reference range (0001-9999) is full.');
-    }
-    const next = storedNumber + 1;
-    transaction.set(counterRef, { lastNumber: next, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    const next = Number(snapshot.exists ? snapshot.data().lastNumber || 0 : 0) + 1;
+    transaction.set(counterRef, { slug, lastNumber: next, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
     return next;
   });
-  return String(nextNumber).padStart(4, '0');
+  return `${slug}-${String(nextNumber).padStart(4, '0')}`;
 }
 
 async function getTelegramSession(chatId, userId) {
@@ -2599,7 +2595,7 @@ async function handleTelegramExpenseUpdate(update) {
     }
 
     const photo = photos[photos.length - 1];
-    const referenceId = await nextExpenseReference();
+    const referenceId = await nextExpenseReference(session.description);
     const caption = [
       `🧾 ${referenceId}`,
       `Description: ${session.description}`,
@@ -2668,222 +2664,82 @@ app.post('/api/telegram/webhook', async (req, res) => {
   }
 });
 
-// Register the webhook automatically after deployment once every required
-// secret/credential is present. No polling/getUpdates is used alongside it.
+// Register the webhook automatically after deployment and on manual request.
+// No polling/getUpdates is used alongside it.
 async function registerTelegramWebhook() {
   const publicBaseUrl = String(process.env.TELEGRAM_WEBHOOK_URL || 'https://shopifycaller.onrender.com').replace(/\/$/, '');
-  if (!telegramConfigured()) return;
-  try {
-    await telegramCall('setWebhook', {
-      url: `${publicBaseUrl}/api/telegram/webhook`,
-      secret_token: telegramWebhookSecret,
-      allowed_updates: ['message', 'callback_query'],
-      drop_pending_updates: false
-    });
-    console.log('✅ Telegram expense webhook registered.');
-  } catch (error) {
-    console.error('❌ Telegram webhook registration failed:', error?.response?.data || error?.message || error);
-  }
-}
-
-// ============================================================
-// DAILY TELEGRAM BUSINESS REPORT — 10:00 AM ASIA/KOLKATA
-// ============================================================
-// Orders are read from the existing atwokcaller database (`db`).
-// Expenses and the duplicate-send guard are read from atwokfundtracking (`trackingDb`).
-// The report sent each morning covers the previous calendar day in India.
-
-function getIndiaDateString(date = new Date()) {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Kolkata',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit'
-  }).formatToParts(date);
-  const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
-  return `${values.year}-${values.month}-${values.day}`;
-}
-
-function getPreviousIndiaDateString(date = new Date()) {
-  return getIndiaDateString(new Date(date.getTime() - 24 * 60 * 60 * 1000));
-}
-
-function getIndiaDayUtcBounds(dateString) {
-  // ISO timestamps for midnight-to-midnight Asia/Kolkata.
-  const start = new Date(`${dateString}T00:00:00+05:30`);
-  const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
-  return { startIso: start.toISOString(), endIso: end.toISOString() };
-}
-
-function formatReportRupees(value) {
-  return `₹${Number(value || 0).toLocaleString('en-IN', {
-    maximumFractionDigits: 2
-  })}`;
-}
-
-async function generateDailyBusinessReport(reportDate) {
-  if (!db || !trackingDb) throw new Error('Both Caller and Tracking Firebase databases must be connected.');
-  if (!telegramBotToken || !telegramGroupChatId) throw new Error('Telegram bot token or group chat ID is missing.');
-
-  const { startIso, endIso } = getIndiaDayUtcBounds(reportDate);
-
-  // Orders belong to atwokcaller. createdAt is stored as an ISO timestamp
-  // by the Shopify webhook and manual sync routes in this server.
-  const ordersSnapshot = await db.collection('orders')
-    .where('createdAt', '>=', startIso)
-    .where('createdAt', '<', endIso)
-    .get();
-
-  const totalOrders = ordersSnapshot.size;
-  const confirmedOrders = ordersSnapshot.docs.reduce((count, doc) => {
-    return count + (String(doc.data()?.status || '') === 'Confirmed' ? 1 : 0);
-  }, 0);
-  const notConfirmedOrders = totalOrders - confirmedOrders;
-  const confirmationRate = totalOrders > 0
-    ? ((confirmedOrders / totalOrders) * 100).toFixed(1)
-    : '0.0';
-
-  // Expenses use a YYYY-MM-DD date field in atwokfundtracking.
-  const expensesSnapshot = await trackingDb.collection('expenses')
-    .where('date', '==', reportDate)
-    .get();
-
-  const debitExpenses = expensesSnapshot.docs
-    .map(doc => doc.data() || {})
-    .filter(expense => String(expense.txType || 'Debit') === 'Debit');
-
-  const totalExpenses = debitExpenses.reduce((sum, expense) => sum + (Number(expense.amount) || 0), 0);
-  const excludedFromProfit = debitExpenses
-    .filter(expense => expense.excludeFromProfit === true)
-    .reduce((sum, expense) => sum + (Number(expense.amount) || 0), 0);
-  const includedInProfit = totalExpenses - excludedFromProfit;
-
-  const categoryTotals = new Map();
-  for (const expense of debitExpenses) {
-    const category = String(expense.category || 'Others');
-    categoryTotals.set(category, (categoryTotals.get(category) || 0) + (Number(expense.amount) || 0));
-  }
-
-  const categoryLines = categoryTotals.size
-    ? [...categoryTotals.entries()]
-        .sort((a, b) => b[1] - a[1])
-        .map(([category, amount]) => `• ${category}: ${formatReportRupees(amount)}`)
-    : ['• No expenses recorded'];
-
-  const formattedDate = new Date(`${reportDate}T00:00:00+05:30`).toLocaleDateString('en-IN', {
-    timeZone: 'Asia/Kolkata',
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric'
+  if (!telegramConfigured()) throw new Error('Telegram is not configured. Check the Telegram and Tracking Firebase environment variables.');
+  const result = await telegramCall('setWebhook', {
+    url: `${publicBaseUrl}/api/telegram/webhook`,
+    secret_token: telegramWebhookSecret,
+    allowed_updates: ['message', 'callback_query'],
+    drop_pending_updates: false
   });
-
-  const summary = totalOrders === 0 && totalExpenses === 0
-    ? 'No orders or expenses were recorded yesterday.'
-    : `${confirmedOrders} of ${totalOrders} orders confirmed; ${formatReportRupees(totalExpenses)} total expenses recorded.`;
-
-  const message = [
-    `📊 ATWOK — DAILY BUSINESS REPORT`,
-    `Report date: ${getIndiaDateString()}`,
-    `Data period: ${formattedDate} (yesterday)`,
-    '',
-    '🛍️ ORDERS',
-    `• Total orders: ${totalOrders}`,
-    `• Confirmed: ${confirmedOrders}`,
-    `• Not confirmed: ${notConfirmedOrders}`,
-    `• Confirmation rate: ${confirmationRate}%`,
-    '',
-    '💸 EXPENSES',
-    `• Total expenses: ${formatReportRupees(totalExpenses)}`,
-    ...categoryLines,
-    '',
-    '📒 NET PROFIT BREAKDOWN',
-    `• Included in Net Profit: ${formatReportRupees(includedInProfit)}`,
-    `• Excluded from Net Profit: ${formatReportRupees(excludedFromProfit)}`,
-    '',
-    `📝 SUMMARY`,
-    summary
-  ].join('\n');
-
-  return message;
+  console.log('✅ Telegram expense webhook registered:', result);
+  return result;
 }
 
-let dailyBusinessReportCheckRunning = false;
-
-async function runDailyBusinessReportCheck() {
-  if (dailyBusinessReportCheckRunning) return;
-  dailyBusinessReportCheckRunning = true;
-
-  try {
-    if (!trackingDb || !telegramBotToken || !telegramGroupChatId) return;
-
-    const now = new Date();
-    const indiaTimeParts = new Intl.DateTimeFormat('en-GB', {
-      timeZone: 'Asia/Kolkata',
-      hour: '2-digit',
-      minute: '2-digit',
-      hourCycle: 'h23'
-    }).formatToParts(now);
-    const timeValues = Object.fromEntries(indiaTimeParts.map(part => [part.type, part.value]));
-    const hour = Number(timeValues.hour);
-    const minute = Number(timeValues.minute);
-
-    // Run from 10:00 AM onward if the server starts late or restarts.
-    // The Firestore report document ensures only one successful send per day.
-    if (hour < 10) return;
-
-    const today = getIndiaDateString(now);
-    const reportDate = getPreviousIndiaDateString(now);
-    const reportRef = trackingDb.collection('dailyBusinessReports').doc(today);
-    const leaseDurationMs = 10 * 60 * 1000;
-
-    const claimed = await trackingDb.runTransaction(async transaction => {
-      const snapshot = await transaction.get(reportRef);
-      const data = snapshot.exists ? snapshot.data() || {} : {};
-      if (data.status === 'sent') return false;
-
-      const leaseUntilMs = Number(data.leaseUntilMs || 0);
-      if (data.status === 'sending' && leaseUntilMs > Date.now()) return false;
-
-      transaction.set(reportRef, {
-        status: 'sending',
-        reportDate,
-        leaseUntilMs: Date.now() + leaseDurationMs,
-        updatedAt: FieldValue.serverTimestamp()
-      }, { merge: true });
-      return true;
-    });
-
-    if (!claimed) return;
-
-    try {
-      const reportMessage = await generateDailyBusinessReport(reportDate);
-      await telegramSendMessage(telegramGroupChatId, reportMessage);
-      await reportRef.set({
-        status: 'sent',
-        reportDate,
-        sentAt: FieldValue.serverTimestamp(),
-        leaseUntilMs: 0,
-        lastError: ''
-      }, { merge: true });
-      console.log(`✅ Daily Telegram business report sent for ${reportDate}.`);
-    } catch (error) {
-      await reportRef.set({
-        status: 'failed',
-        leaseUntilMs: 0,
-        lastError: String(error?.message || error).slice(0, 500),
-        updatedAt: FieldValue.serverTimestamp()
-      }, { merge: true }).catch(() => {});
-      throw error;
-    }
-  } catch (error) {
-    console.error('❌ Daily Telegram business report failed:', error?.response?.data || error?.message || error);
-  } finally {
-    dailyBusinessReportCheckRunning = false;
+// Protected manual trigger. Set TELEGRAM_WEBHOOK_ADMIN_SECRET on Render, then
+// POST to this route with the same value in the x-telegram-admin-secret header.
+app.post('/api/telegram/register-webhook', async (req, res) => {
+  if (!telegramWebhookAdminSecret) {
+    return res.status(503).json({ success: false, message: 'Manual webhook registration is disabled. Configure TELEGRAM_WEBHOOK_ADMIN_SECRET on Render.' });
   }
-}
+  const suppliedSecret = String(req.get('x-telegram-admin-secret') || '');
+  const expected = Buffer.from(telegramWebhookAdminSecret);
+  const supplied = Buffer.from(suppliedSecret);
+  const secretMatches = expected.length === supplied.length && crypto.timingSafeEqual(expected, supplied);
+  if (!secretMatches) {
+    return res.status(401).json({ success: false, message: 'Unauthorized.' });
+  }
+  try {
+    const result = await registerTelegramWebhook();
+    return res.status(200).json({ success: true, message: 'Telegram webhook registered successfully.', telegram: result });
+  } catch (error) {
+    console.error('❌ Manual Telegram webhook registration failed:', error?.response?.data || error?.message || error);
+    return res.status(502).json({ success: false, message: 'Telegram webhook registration failed.', error: error?.response?.data?.description || error?.message || 'Unknown error' });
+  }
+});
 
-// Check once per minute. This uses Node's built-in timer; no new npm package is required.
-setInterval(runDailyBusinessReportCheck, 60 * 1000);
+// Mobile-friendly one-tap registration. Open this URL in a browser:
+// GET /api/telegram/register-webhook?key=YOUR_ADMIN_SECRET
+// Keep the URL private because the secret is part of the query string.
+app.get('/api/telegram/register-webhook', async (req, res) => {
+  if (!telegramWebhookAdminSecret) {
+    return res.status(503).json({ success: false, message: 'Manual webhook registration is disabled. Configure TELEGRAM_WEBHOOK_ADMIN_SECRET on Render.' });
+  }
+  const suppliedSecret = String(req.query.key || '');
+  const expected = Buffer.from(telegramWebhookAdminSecret);
+  const supplied = Buffer.from(suppliedSecret);
+  const secretMatches = expected.length === supplied.length && crypto.timingSafeEqual(expected, supplied);
+  if (!secretMatches) return res.status(401).json({ success: false, message: 'Unauthorized. Check the secret in your private registration link.' });
+  try {
+    const result = await registerTelegramWebhook();
+    return res.status(200).json({ success: true, message: 'Telegram webhook registered successfully.', telegram: result });
+  } catch (error) {
+    console.error('❌ Mobile Telegram webhook registration failed:', error?.response?.data || error?.message || error);
+    return res.status(502).json({ success: false, message: 'Telegram webhook registration failed.', error: error?.response?.data?.description || error?.message || 'Unknown error' });
+  }
+});
+
+// Protected status check for Telegram webhook diagnostics.
+app.get('/api/telegram/webhook-info', async (req, res) => {
+  if (!telegramWebhookAdminSecret) {
+    return res.status(503).json({ success: false, message: 'Webhook diagnostics are disabled. Configure TELEGRAM_WEBHOOK_ADMIN_SECRET on Render.' });
+  }
+  const suppliedSecret = String(req.get('x-telegram-admin-secret') || '');
+  const expected = Buffer.from(telegramWebhookAdminSecret);
+  const supplied = Buffer.from(suppliedSecret);
+  const secretMatches = expected.length === supplied.length && crypto.timingSafeEqual(expected, supplied);
+  if (!secretMatches) return res.status(401).json({ success: false, message: 'Unauthorized.' });
+  try {
+    const info = await telegramCall('getWebhookInfo', {});
+    return res.status(200).json({ success: true, webhook: info });
+  } catch (error) {
+    console.error('❌ Telegram webhook status check failed:', error?.response?.data || error?.message || error);
+    return res.status(502).json({ success: false, message: 'Could not retrieve Telegram webhook status.', error: error?.response?.data?.description || error?.message || 'Unknown error' });
+  }
+});
 
 // ============================================================
 // SERVER START
@@ -2896,5 +2752,4 @@ app.listen(PORT, () => {
   console.log(`🩺 ATWOK API build: ${ATWOK_API_BUILD}`);
   console.log('📲 WhatsApp tracking route: POST /api/whatsapp/tracking/send');
   registerTelegramWebhook();
-  runDailyBusinessReportCheck();
 });
