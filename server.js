@@ -814,7 +814,37 @@ app.post('/api/meta/whatsapp/send-text', requireWhatsAppHubSessionOnly, async (r
       return res.status(502).json({ success: false, message: 'Meta did not confirm the message send.' });
     }
 
-    console.log(`Meta WhatsApp text accepted: recipient=${to}, messageId=${messageId}`);
+    // Persist the accepted outbound message so it remains visible after a
+    // browser refresh. Use Meta's message ID as the Firestore document ID to
+    // make this write idempotent.
+    try {
+      await db.collection('metaWhatsAppMessages').doc(messageId).set({
+        direction: 'outgoing',
+        message: {
+          id: messageId,
+          to,
+          timestamp: String(Math.floor(Date.now() / 1000)),
+          type: 'text',
+          text: { body: message }
+        },
+        phone: to,
+        metaMessageId: messageId,
+        phoneNumberId: META_WHATSAPP_PHONE_NUMBER_ID,
+        receivedAt: FieldValue.serverTimestamp(),
+        sentAt: FieldValue.serverTimestamp()
+      }, { merge: true });
+    } catch (persistError) {
+      console.error('Meta WhatsApp message was accepted but Firestore history save failed:', persistError?.message || persistError);
+      return res.status(502).json({
+        success: false,
+        sent: true,
+        persisted: false,
+        messageId,
+        message: 'Meta accepted the message, but it could not be saved to chat history. Do not resend; check Firestore permissions and logs.'
+      });
+    }
+
+    console.log(`Meta WhatsApp text accepted and saved: recipient=${to}, messageId=${messageId}`);
     return res.status(200).json({
       success: true,
       provider: 'meta',
