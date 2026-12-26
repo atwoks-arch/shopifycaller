@@ -38,7 +38,7 @@ app.get('/api/health', (req, res) => {
     success: true,
     service: 'ATWOK Backend',
     build: ATWOK_API_BUILD,
-    trackingWhatsAppRoute: 'POST /api/whatsapp/tracking/send', rtoWhatsAppRoute: 'POST /api/whatsapp/rto/send', automationRoutes: true, trackingFirebaseReady, telegramExpenseCaptureConfigured: telegramConfigured()
+    metaWhatsAppSendRoute: 'POST /api/meta/whatsapp/send-text', trackingWhatsAppRoute: 'POST /api/whatsapp/tracking/send', rtoWhatsAppRoute: 'POST /api/whatsapp/rto/send', automationRoutes: true, trackingFirebaseReady, telegramExpenseCaptureConfigured: telegramConfigured()
   });
 });
 
@@ -752,6 +752,88 @@ function requireWhatsAppHubSession(req, res, next) {
   }
   return next();
 }
+
+
+// ============================================================
+// META WHATSAPP CLOUD API — SEND A TEXT MESSAGE
+// ============================================================
+// Uses the existing ATWOK WhatsApp Hub session, but does not depend on
+// WACRM_API_TOKEN and does not enter or modify the legacy WACRM send queue.
+const META_WHATSAPP_ACCESS_TOKEN = process.env.META_WHATSAPP_ACCESS_TOKEN || '';
+const META_WHATSAPP_PHONE_NUMBER_ID = process.env.META_WHATSAPP_PHONE_NUMBER_ID || '';
+const META_GRAPH_API_VERSION = String(process.env.META_GRAPH_API_VERSION || 'v23.0').trim();
+
+function requireWhatsAppHubSessionOnly(req, res, next) {
+  const authorization = String(req.get('authorization') || '');
+  const token = authorization.startsWith('Bearer ') ? authorization.slice(7).trim() : '';
+  if (!verifyWhatsAppHubSession(token)) {
+    return res.status(401).json({ success: false, message: 'Your secure session has expired. Please log in again.' });
+  }
+  return next();
+}
+
+app.post('/api/meta/whatsapp/send-text', requireWhatsAppHubSessionOnly, async (req, res) => {
+  try {
+    if (!META_WHATSAPP_ACCESS_TOKEN || !META_WHATSAPP_PHONE_NUMBER_ID) {
+      return res.status(503).json({
+        success: false,
+        message: 'Meta WhatsApp is not configured. Add META_WHATSAPP_ACCESS_TOKEN and META_WHATSAPP_PHONE_NUMBER_ID in Render.'
+      });
+    }
+
+    const rawPhone = String(req.body?.phone || '').trim();
+    const message = String(req.body?.message || '').trim();
+    if (!rawPhone || !message) {
+      return res.status(400).json({ success: false, message: 'Phone and message are required.' });
+    }
+    if (message.length > 4096) {
+      return res.status(400).json({ success: false, message: 'Text messages must be 4,096 characters or fewer.' });
+    }
+
+    const to = normalizeWhatsAppPhone(rawPhone);
+    const graphVersion = META_GRAPH_API_VERSION.replace(/^\/+|\/+$/g, '');
+    const endpoint = `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(META_WHATSAPP_PHONE_NUMBER_ID)}/messages`;
+
+    const response = await axios.post(endpoint, {
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to,
+      type: 'text',
+      text: { preview_url: false, body: message }
+    }, {
+      headers: {
+        Authorization: `Bearer ${META_WHATSAPP_ACCESS_TOKEN}`,
+        'Content-Type': 'application/json'
+      },
+      timeout: 30000
+    });
+
+    const messageId = response.data?.messages?.[0]?.id || '';
+    if (!messageId) {
+      console.error('Meta WhatsApp API returned no message ID:', response.data);
+      return res.status(502).json({ success: false, message: 'Meta did not confirm the message send.' });
+    }
+
+    console.log(`Meta WhatsApp text accepted: recipient=${to}, messageId=${messageId}`);
+    return res.status(200).json({
+      success: true,
+      provider: 'meta',
+      to,
+      messageId,
+      message: 'Message accepted by Meta WhatsApp Cloud API.'
+    });
+  } catch (error) {
+    const metaError = error.response?.data?.error;
+    console.error('Meta WhatsApp text send failed:', metaError || error.message || error);
+    const status = Number(error.response?.status) || 502;
+    return res.status(status).json({
+      success: false,
+      message: metaError?.message || error.message || 'Meta WhatsApp message could not be sent.',
+      code: metaError?.code || null,
+      errorSubcode: metaError?.error_subcode || null
+    });
+  }
+});
 
 
 app.get('/api/whatsapp/automation-control', requireWhatsAppHubSession, async (req, res) => {
