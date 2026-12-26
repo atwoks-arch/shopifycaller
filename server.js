@@ -27,7 +27,7 @@ if (allowedOrigins.length) {
   app.use(cors());
 }
 app.use(express.json({
-  limit: '2mb',
+  limit: '8mb',
   verify: (req, res, buffer) => { req.rawBody = Buffer.from(buffer); }
 }));
 
@@ -814,37 +814,7 @@ app.post('/api/meta/whatsapp/send-text', requireWhatsAppHubSessionOnly, async (r
       return res.status(502).json({ success: false, message: 'Meta did not confirm the message send.' });
     }
 
-    // Persist the accepted outbound message so it remains visible after a
-    // browser refresh. Use Meta's message ID as the Firestore document ID to
-    // make this write idempotent.
-    try {
-      await db.collection('metaWhatsAppMessages').doc(messageId).set({
-        direction: 'outgoing',
-        message: {
-          id: messageId,
-          to,
-          timestamp: String(Math.floor(Date.now() / 1000)),
-          type: 'text',
-          text: { body: message }
-        },
-        phone: to,
-        metaMessageId: messageId,
-        phoneNumberId: META_WHATSAPP_PHONE_NUMBER_ID,
-        receivedAt: FieldValue.serverTimestamp(),
-        sentAt: FieldValue.serverTimestamp()
-      }, { merge: true });
-    } catch (persistError) {
-      console.error('Meta WhatsApp message was accepted but Firestore history save failed:', persistError?.message || persistError);
-      return res.status(502).json({
-        success: false,
-        sent: true,
-        persisted: false,
-        messageId,
-        message: 'Meta accepted the message, but it could not be saved to chat history. Do not resend; check Firestore permissions and logs.'
-      });
-    }
-
-    console.log(`Meta WhatsApp text accepted and saved: recipient=${to}, messageId=${messageId}`);
+    console.log(`Meta WhatsApp text accepted: recipient=${to}, messageId=${messageId}`);
     return res.status(200).json({
       success: true,
       provider: 'meta',
@@ -872,6 +842,117 @@ app.post('/api/meta/whatsapp/send-text', requireWhatsAppHubSessionOnly, async (r
 // This route is independent of the retired WACRM integration.
 // ============================================================
 const META_WHATSAPP_PROFILE_FIELDS = 'about,address,description,email,profile_picture_url,websites,vertical';
+const META_APP_ID = String(process.env.META_APP_ID || '').trim();
+
+
+// ============================================================
+// META WHATSAPP CLOUD API — BUSINESS PROFILE PICTURE
+// Uses Meta's official resumable upload flow. The browser sends
+// base64 only to this authenticated backend; Meta credentials stay server-side.
+// Requires META_APP_ID + whatsapp_business_management permission.
+// ============================================================
+app.post('/api/meta/whatsapp/business-profile-picture', requireWhatsAppHubSessionOnly, async (req, res) => {
+  try {
+    if (!META_WHATSAPP_ACCESS_TOKEN || !META_WHATSAPP_PHONE_NUMBER_ID || !META_APP_ID) {
+      return res.status(503).json({
+        success: false,
+        message: 'Profile photo upload is not configured. Add META_APP_ID, META_WHATSAPP_ACCESS_TOKEN and META_WHATSAPP_PHONE_NUMBER_ID in Render.'
+      });
+    }
+
+    const mimeType = String(req.body?.mimeType || '').toLowerCase().trim();
+    const fileName = String(req.body?.fileName || 'atwok-profile.jpg').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 100);
+    const base64 = String(req.body?.fileBase64 || '').replace(/^data:[^;]+;base64,/, '').trim();
+
+    if (!['image/jpeg', 'image/png'].includes(mimeType)) {
+      return res.status(400).json({ success: false, message: 'Choose a JPG or PNG image.' });
+    }
+    if (!base64 || base64.length > 7 * 1024 * 1024) {
+      return res.status(400).json({ success: false, message: 'Image is missing or too large. Maximum upload size is 5 MB.' });
+    }
+
+    const fileBuffer = Buffer.from(base64, 'base64');
+    if (!fileBuffer.length || fileBuffer.length > 5 * 1024 * 1024) {
+      return res.status(400).json({ success: false, message: 'Image must be 5 MB or smaller.' });
+    }
+
+    // Verify file signature instead of trusting the browser-supplied MIME type.
+    const isJpeg = fileBuffer.length >= 3 && fileBuffer[0] === 0xff && fileBuffer[1] === 0xd8 && fileBuffer[2] === 0xff;
+    const isPng = fileBuffer.length >= 8 && fileBuffer.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    if ((mimeType === 'image/jpeg' && !isJpeg) || (mimeType === 'image/png' && !isPng)) {
+      return res.status(400).json({ success: false, message: 'The selected file does not match its image format.' });
+    }
+
+    const graphVersion = META_GRAPH_API_VERSION.replace(/^\/+|\/+$/g, '');
+    const createSessionUrl = `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(META_APP_ID)}/uploads`;
+
+    // Step 1: create a resumable upload session.
+    const sessionResponse = await axios.post(createSessionUrl, null, {
+      params: {
+        file_length: fileBuffer.length,
+        file_type: mimeType,
+        file_name: fileName
+      },
+      headers: { Authorization: `OAuth ${META_WHATSAPP_ACCESS_TOKEN}` },
+      timeout: 30000
+    });
+
+    const uploadSessionId = sessionResponse.data?.id;
+    if (!uploadSessionId) {
+      throw new Error('Meta did not return an upload session ID.');
+    }
+
+    // Step 2: upload the raw binary file data and receive a profile-picture handle.
+    const uploadResponse = await axios.post(
+      `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(uploadSessionId)}`,
+      fileBuffer,
+      {
+        headers: {
+          Authorization: `OAuth ${META_WHATSAPP_ACCESS_TOKEN}`,
+          'Content-Type': mimeType,
+          file_offset: '0'
+        },
+        maxBodyLength: 6 * 1024 * 1024,
+        timeout: 60000
+      }
+    );
+
+    const profilePictureHandle = uploadResponse.data?.h || uploadResponse.data?.handle;
+    if (!profilePictureHandle) {
+      console.error('Meta resumable upload returned no picture handle:', uploadResponse.data);
+      return res.status(502).json({ success: false, message: 'Meta uploaded the image but did not return a profile-picture handle.' });
+    }
+
+    // Step 3: apply the handle to this WhatsApp Business phone number.
+    const profileEndpoint = `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(META_WHATSAPP_PHONE_NUMBER_ID)}/whatsapp_business_profile`;
+    const updateResponse = await axios.post(profileEndpoint, {
+      messaging_product: 'whatsapp',
+      profile_picture_handle: profilePictureHandle
+    }, {
+      headers: {
+        Authorization: `Bearer ${META_WHATSAPP_ACCESS_TOKEN}`,
+        'Content-Type': 'application/json'
+      },
+      timeout: 30000
+    });
+
+    console.log('Meta WhatsApp business profile picture update accepted.');
+    return res.json({
+      success: true,
+      result: updateResponse.data,
+      message: 'ATWOK profile picture update accepted by Meta.'
+    });
+  } catch (error) {
+    const metaError = error.response?.data?.error;
+    console.error('Meta WhatsApp profile picture upload failed:', metaError || error.message || error);
+    return res.status(Number(error.response?.status) || 502).json({
+      success: false,
+      message: metaError?.message || error.message || 'Could not update the WhatsApp business profile picture.',
+      code: metaError?.code || null,
+      errorSubcode: metaError?.error_subcode || null
+    });
+  }
+});
 
 app.get('/api/meta/whatsapp/business-profile', requireWhatsAppHubSessionOnly, async (req, res) => {
   try {
