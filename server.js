@@ -2790,7 +2790,7 @@ try {
 }
 
 const TELEGRAM_API = 'https://api.telegram.org';
-const TELEGRAM_CATEGORIES = ['Food', 'Ads', 'Shipping', 'Rent & Maintenance', 'Products', 'Others'];
+const TELEGRAM_CATEGORIES = ['Food', 'Ads', 'Shipping', 'Rent & Maintenance', 'Products', 'Payout', 'Others'];
 const telegramBotToken = process.env.TELEGRAM_BOT_TOKEN || '';
 const telegramGroupChatId = process.env.TELEGRAM_CHAT_ID || '';
 const telegramWebhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET || '';
@@ -2839,16 +2839,28 @@ function indiaExpenseDate() {
   return `${values.year}-${values.month}-${values.day}`;
 }
 
-async function nextExpenseReference(description) {
-  const slug = expenseReferenceSlug(description);
-  const counterRef = trackingDb.collection('expenseReferenceCounters').doc(slug.toLowerCase());
+// Shared global expense reference counter used by both the dashboard and Telegram.
+// Stored in Firestore, so it survives Render restarts and Telegram cancellations.
+async function nextExpenseReference() {
+  const counterRef = trackingDb.collection('expenseReferenceCounters').doc('globalFourDigit');
   const nextNumber = await trackingDb.runTransaction(async transaction => {
     const snapshot = await transaction.get(counterRef);
-    const next = Number(snapshot.exists ? snapshot.data().lastNumber || 0 : 0) + 1;
-    transaction.set(counterRef, { slug, lastNumber: next, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+    const current = Number(snapshot.exists ? snapshot.data().lastNumber || 0 : 0);
+    if (!Number.isSafeInteger(current) || current < 0) {
+      throw new Error('Invalid global expense reference counter.');
+    }
+    if (current >= 999999) {
+      throw new Error('The six-digit expense reference range (000001-999999) is full.');
+    }
+    const next = current + 1;
+    transaction.set(counterRef, {
+      lastNumber: next,
+      format: 'EXP-000001',
+      updatedAt: FieldValue.serverTimestamp()
+    }, { merge: true });
     return next;
   });
-  return `${slug}-${String(nextNumber).padStart(4, '0')}`;
+  return `EXP-${String(nextNumber).padStart(6, '0')}`;
 }
 
 async function getTelegramSession(chatId, userId) {
@@ -2973,7 +2985,7 @@ async function handleTelegramExpenseUpdate(update) {
     }
 
     const photo = photos[photos.length - 1];
-    const referenceId = await nextExpenseReference(session.description);
+    const referenceId = await nextExpenseReference();
     const caption = [
       `🧾 ${referenceId}`,
       `Description: ${session.description}`,
