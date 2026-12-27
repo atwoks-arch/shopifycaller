@@ -2791,6 +2791,11 @@ try {
 
 const TELEGRAM_API = 'https://api.telegram.org';
 const TELEGRAM_CATEGORIES = ['Food', 'Ads', 'Shipping', 'Rent & Maintenance', 'Products', 'Payout', 'Others'];
+const TELEGRAM_ACCOUNTS = [
+  { id: 'savings', name: 'Savings Account' },
+  { id: 'current', name: 'Current Account' },
+  { id: 'cash', name: 'Cash in Hand' }
+];
 const telegramBotToken = process.env.TELEGRAM_BOT_TOKEN || '';
 const telegramGroupChatId = process.env.TELEGRAM_CHAT_ID || '';
 const telegramWebhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET || '';
@@ -2817,6 +2822,28 @@ async function telegramSendMessage(chatId, text, replyMarkup) {
   return telegramCall('sendMessage', payload);
 }
 
+// Acknowledge inline-button taps immediately. A stale callback query must not
+// prevent the expense workflow from continuing, so Telegram's expiry response
+// is logged and safely ignored.
+async function acknowledgeTelegramCallback(callbackQueryId) {
+  if (!callbackQueryId) return;
+  try {
+    // Keep this request short so a network delay cannot consume Telegram's
+    // callback-query acknowledgement window.
+    const response = await axios.post(
+      `${TELEGRAM_API}/bot${telegramBotToken}/answerCallbackQuery`,
+      { callback_query_id: callbackQueryId },
+      { timeout: 4000 }
+    );
+    if (!response.data?.ok) {
+      throw new Error(response.data?.description || 'Telegram callback acknowledgement failed.');
+    }
+  } catch (error) {
+    const description = error?.response?.data?.description || error?.message || String(error);
+    console.warn('Telegram callback acknowledgement could not be completed; continuing update:', description);
+  }
+}
+
 function telegramSessionId(chatId, userId) {
   return `${String(chatId).replace(/[^0-9-]/g, '_')}_${String(userId).replace(/[^0-9]/g, '')}`;
 }
@@ -2839,25 +2866,13 @@ function indiaExpenseDate() {
   return `${values.year}-${values.month}-${values.day}`;
 }
 
-// Shared global expense reference counter used by both the dashboard and Telegram.
-// Stored in Firestore, so it survives Render restarts and Telegram cancellations.
 async function nextExpenseReference() {
+  // One global, transaction-safe sequence for all expenses: EXP-000001, EXP-000002, ...
   const counterRef = trackingDb.collection('expenseReferenceCounters').doc('globalFourDigit');
   const nextNumber = await trackingDb.runTransaction(async transaction => {
     const snapshot = await transaction.get(counterRef);
-    const current = Number(snapshot.exists ? snapshot.data().lastNumber || 0 : 0);
-    if (!Number.isSafeInteger(current) || current < 0) {
-      throw new Error('Invalid global expense reference counter.');
-    }
-    if (current >= 999999) {
-      throw new Error('The six-digit expense reference range (000001-999999) is full.');
-    }
-    const next = current + 1;
-    transaction.set(counterRef, {
-      lastNumber: next,
-      format: 'EXP-000001',
-      updatedAt: FieldValue.serverTimestamp()
-    }, { merge: true });
+    const next = Number(snapshot.exists ? snapshot.data().lastNumber || 0 : 0) + 1;
+    transaction.set(counterRef, { prefix: 'EXP', lastNumber: next, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
     return next;
   });
   return `EXP-${String(nextNumber).padStart(6, '0')}`;
@@ -2882,19 +2897,38 @@ async function handleTelegramExpenseUpdate(update) {
   let session = sessionResult.data || null;
 
   if (callback) {
-    await telegramCall('answerCallbackQuery', { callback_query_id: callback.id });
     const callbackData = String(callback.data || '');
 
     if (callbackData.startsWith('expense_cat:')) {
       const selectedCategory = callbackData.replace(/^expense_cat:/, '');
       if (!session || session.step !== 'category' || !TELEGRAM_CATEGORIES.includes(selectedCategory)) return;
       await sessionRef.set({
-        ...session, category: selectedCategory, step: 'profit_exclusion',
+        ...session, category: selectedCategory, step: 'account',
         updatedAt: FieldValue.serverTimestamp()
+      }, { merge: true });
+      const accountKeyboard = [
+        TELEGRAM_ACCOUNTS.slice(0, 2).map(account => ({
+          text: account.name, callback_data: `expense_account:${account.id}`
+        })),
+        TELEGRAM_ACCOUNTS.slice(2).map(account => ({
+          text: account.name, callback_data: `expense_account:${account.id}`
+        }))
+      ];
+      await telegramSendMessage(chatId, 'Which account did you pay from?', { inline_keyboard: accountKeyboard });
+      return;
+    }
+
+    if (callbackData.startsWith('expense_account:')) {
+      const selectedAccountId = callbackData.replace(/^expense_account:/, '');
+      const selectedAccount = TELEGRAM_ACCOUNTS.find(account => account.id === selectedAccountId);
+      if (!session || session.step !== 'account' || !selectedAccount) return;
+      await sessionRef.set({
+        ...session, accountId: selectedAccount.id, accountName: selectedAccount.name,
+        step: 'profit_exclusion', updatedAt: FieldValue.serverTimestamp()
       }, { merge: true });
       await telegramSendMessage(
         chatId,
-        'Should this expense be excluded from Net Profit?\n\nExample: stock purchases are deducted from your account balance but excluded from Net Profit.',
+        `Paid from: ${selectedAccount.name}\n\nShould this expense be excluded from Net Profit?\n\nExample: stock purchases are deducted from your account balance but excluded from Net Profit.`,
         { inline_keyboard: [[
           { text: 'Yes — Ignore from Net Profit', callback_data: 'expense_profit:yes' },
           { text: 'No — Include in Net Profit', callback_data: 'expense_profit:no' }
@@ -2991,6 +3025,7 @@ async function handleTelegramExpenseUpdate(update) {
       `Description: ${session.description}`,
       `Amount: ₹${Number(session.amount).toFixed(2)}`,
       `Category: ${session.category}`,
+      `Paid from: ${session.accountName || session.accountId || 'Not selected'}`,
       `Net Profit: ${session.excludeFromProfit ? 'Excluded' : 'Included'}`,
       `Type: Debit`,
       `Date: ${indiaExpenseDate()}`
@@ -3008,6 +3043,7 @@ async function handleTelegramExpenseUpdate(update) {
       title: String(session.description).trim(),
       category: session.category,
       amount: Number(session.amount),
+      accountId: session.accountId,
       // Always affects account balance; this flag controls Net Profit only.
       excludeFromProfit: session.excludeFromProfit === true,
       isDebt: false,
@@ -3024,7 +3060,7 @@ async function handleTelegramExpenseUpdate(update) {
     };
     await trackingDb.collection('expenses').add(expense);
     await sessionRef.delete();
-    await telegramSendMessage(chatId, `✅ Expense saved!\nReference: ${referenceId}\n₹${Number(session.amount).toFixed(2)} · ${session.description}\nCategory: ${session.category}`);
+    await telegramSendMessage(chatId, `✅ Expense saved!\nReference: ${referenceId}\n₹${Number(session.amount).toFixed(2)} · ${session.description}\nCategory: ${session.category}\nAccount: ${session.accountName || session.accountId}`);
     return;
   }
 }
@@ -3039,6 +3075,13 @@ app.post('/api/telegram/webhook', async (req, res) => {
   const update = req.body || {};
   const updateId = update.update_id;
   if (updateId === undefined || updateId === null) return res.status(200).json({ success: true, ignored: true });
+
+  // Telegram requires callback queries to be answered quickly. Do this before
+  // duplicate checks, Firestore reads, or any other potentially slow work.
+  if (update.callback_query?.id) {
+    await acknowledgeTelegramCallback(update.callback_query.id);
+  }
+
   const processedRef = trackingDb.collection('telegramProcessedUpdates').doc(String(updateId));
   try {
     const existing = await processedRef.get();
