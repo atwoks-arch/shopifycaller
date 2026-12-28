@@ -1801,17 +1801,44 @@ async function sendAutomaticOrderConfirmation(orderDocId) {
     });
     return { success: true };
   } catch (error) {
-    const detail = error?.response?.data?.message || error.message || 'Automatic confirmation send failed.';
+    // Meta Graph API puts its useful validation details under response.data.error.
+    // Keep the full provider response in Render logs so template mismatches are diagnosable.
+    const metaError = error?.response?.data?.error || null;
+    const detail = metaError?.message
+      || error?.response?.data?.message
+      || error?.message
+      || 'Automatic confirmation send failed.';
+    const diagnostic = {
+      httpStatus: error?.response?.status || null,
+      code: metaError?.code || null,
+      errorSubcode: metaError?.error_subcode || null,
+      type: metaError?.type || null,
+      message: detail,
+      fbtraceId: metaError?.fbtrace_id || null
+    };
+    console.error(`Meta order-confirmation template request failed for ${orderDocId}:`, JSON.stringify({
+      ...diagnostic,
+      response: error?.response?.data || null
+    }));
+
     await orderRef.set({
       whatsappConfirmation: {
         status: error?.code === 'ECONNABORTED' ? 'UNKNOWN' : 'FAILED',
         failedAt: FieldValue.serverTimestamp(), error: detail,
+        metaHttpStatus: diagnostic.httpStatus,
+        metaErrorCode: diagnostic.code,
+        metaErrorSubcode: diagnostic.errorSubcode,
+        metaErrorType: diagnostic.type,
+        metaFbtraceId: diagnostic.fbtraceId,
         source: 'SHOPIFY_NEW_ORDER_WEBHOOK'
       }
     }, { merge: true }).catch(saveError => console.error('Could not save automatic confirmation failure:', saveError?.message || saveError));
     await saveWhatsAppAutomationLog('ORDER_CONFIRMATION', {
       status: 'FAILED', orderDocId, shopifyOrderId: order.shopifyOrderId || order.orderId || '',
-      customerName: order.customerName || '', phone, product: claim.product, error: detail
+      customerName: order.customerName || '', phone, product: claim.product, error: detail,
+      metaHttpStatus: diagnostic.httpStatus,
+      metaErrorCode: diagnostic.code,
+      metaErrorSubcode: diagnostic.errorSubcode
     });
     console.error(`Automatic confirmation failed for ${orderDocId}:`, detail);
     return { success: false, error: detail };
