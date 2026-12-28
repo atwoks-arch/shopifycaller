@@ -46,9 +46,25 @@ app.get('/api/health', (req, res) => {
 // FIREBASE
 // ============================================================
 
-const serviceAccount = require('./serviceAccountKey.json');
+// Main Firebase credentials (ATWOK order-calling database).
+// Render can provide the JSON through either supported environment-variable
+// name below. The local JSON file is retained as a development fallback.
+const serviceAccountJson =
+  process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
+  process.env['serviceAccountKey.json'];
 
-if (!getApps().length) {
+const serviceAccount = serviceAccountJson
+  ? JSON.parse(serviceAccountJson)
+  : require('./serviceAccountKey.json');
+
+if (serviceAccount.project_id !== 'atwokcaller') {
+  throw new Error(
+    `Main Firebase credential must belong to atwokcaller; received: ${serviceAccount.project_id || 'unknown project'}.`
+  );
+}
+
+const defaultFirebaseApp = getApps().find(firebaseApp => firebaseApp.name === '[DEFAULT]');
+if (!defaultFirebaseApp) {
   initializeApp({
     credential: cert(serviceAccount)
   });
