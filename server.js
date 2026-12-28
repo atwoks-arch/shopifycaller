@@ -32,13 +32,13 @@ app.use(express.json({
 }));
 
 // Deployment diagnostic: open /api/health to confirm which backend build is live.
-const ATWOK_API_BUILD = 'atwok-global-whatsapp-queue-2026-12-05-v1';
+const ATWOK_API_BUILD = 'atwok-meta-confirmation-template-test-v1';
 app.get('/api/health', (req, res) => {
   res.status(200).json({
     success: true,
     service: 'ATWOK Backend',
     build: ATWOK_API_BUILD,
-    metaWhatsAppSendRoute: 'POST /api/meta/whatsapp/send-text', trackingWhatsAppRoute: 'POST /api/whatsapp/tracking/send', rtoWhatsAppRoute: 'POST /api/whatsapp/rto/send', automationRoutes: true, trackingFirebaseReady, telegramExpenseCaptureConfigured: telegramConfigured()
+    metaWhatsAppSendRoute: 'POST /api/meta/whatsapp/send-text', metaOrderConfirmationTemplate: META_ORDER_CONFIRMATION_TEMPLATE, trackingWhatsAppRoute: 'POST /api/whatsapp/tracking/send', rtoWhatsAppRoute: 'POST /api/whatsapp/rto/send', automationRoutes: true, trackingFirebaseReady, telegramExpenseCaptureConfigured: telegramConfigured()
   });
 });
 
@@ -1690,6 +1690,63 @@ const AUTO_ORDER_CONFIRMATION_TEMPLATE =
   `After your confirmation, we will prepare and dispatch your parcel. Your tracking ID will be shared after dispatch.\n\n` +
   `Thank you for choosing ATWOK! ❤️`;
 
+const META_ORDER_CONFIRMATION_TEMPLATE = 'atwok_order_confirmation';
+const META_ORDER_CONFIRMATION_LANGUAGE = 'en';
+
+// Sends the approved Meta template. The approved template has two body
+// variables: {{1}} customer name and {{2}} Shopify order ID, plus two
+// quick-reply buttons. Other WhatsApp automations remain unchanged.
+async function sendMetaOrderConfirmationTemplate(phone, customerName, orderId) {
+  if (!META_WHATSAPP_ACCESS_TOKEN || !META_WHATSAPP_PHONE_NUMBER_ID) {
+    throw new Error('Meta WhatsApp is not configured. Add META_WHATSAPP_ACCESS_TOKEN and META_WHATSAPP_PHONE_NUMBER_ID in Render.');
+  }
+
+  const to = normalizeWhatsAppPhone(phone);
+  const graphVersion = META_GRAPH_API_VERSION.replace(/^\/+|\/+$/g, '');
+  const endpoint = `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(META_WHATSAPP_PHONE_NUMBER_ID)}/messages`;
+  const response = await axios.post(endpoint, {
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to,
+    type: 'template',
+    template: {
+      name: META_ORDER_CONFIRMATION_TEMPLATE,
+      language: { code: META_ORDER_CONFIRMATION_LANGUAGE },
+      components: [
+        {
+          type: 'body',
+          parameters: [
+            { type: 'text', text: String(customerName || 'Customer') },
+            { type: 'text', text: String(orderId || '') }
+          ]
+        },
+        {
+          type: 'button',
+          sub_type: 'quick_reply',
+          index: '0',
+          parameters: [{ type: 'payload', payload: 'CONFIRM_ORDER' }]
+        },
+        {
+          type: 'button',
+          sub_type: 'quick_reply',
+          index: '1',
+          parameters: [{ type: 'payload', payload: 'CANCEL_ORDER' }]
+        }
+      ]
+    }
+  }, {
+    headers: {
+      Authorization: `Bearer ${META_WHATSAPP_ACCESS_TOKEN}`,
+      'Content-Type': 'application/json'
+    },
+    timeout: 30000
+  });
+
+  const messageId = response.data?.messages?.[0]?.id || '';
+  if (!messageId) throw new Error('Meta did not confirm the template message send.');
+  return { messageId, to, response: response.data };
+}
+
 async function sendAutomaticOrderConfirmation(orderDocId) {
   const orderRef = db.collection('orders').doc(String(orderDocId));
   let order = null;
@@ -1727,21 +1784,15 @@ async function sendAutomaticOrderConfirmation(orderDocId) {
     return { success: false, skipped: true, reason: claim.reason };
   }
 
-  const message = buildWhatsAppConfirmationMessage(order, AUTO_ORDER_CONFIRMATION_TEMPLATE, order.shopifyOrderId || order.orderId || '');
+  const orderId = String(order.shopifyOrderId || order.orderId || orderDocId);
   try {
-    if (!WACRM_API_TOKEN) throw new Error('WhatsApp CRM token is missing.');
-    const response = await sendWhatsAppThroughGlobalQueue(
-      `${WACRM_API_BASE_URL}/api/enviar-texto/${encodeURIComponent(WACRM_API_TOKEN)}`,
-      { phone, message },
-      { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 30000, queueMeta: { type: 'ORDER_CONFIRMATION', orderId: order.shopifyOrderId || order.orderId || orderDocId, customerName: order.customerName } }
-    );
-    if (response.data?.success !== true) {
-      throw new Error(response.data?.message || 'WhatsApp provider rejected the confirmation message.');
-    }
+    const sent = await sendMetaOrderConfirmationTemplate(phone, order.customerName || 'Customer', orderId);
     await orderRef.set({
       whatsappConfirmation: {
         status: 'SENT', sentAt: FieldValue.serverTimestamp(),
-        lastSentPhone: phone, lastMessage: message, source: 'SHOPIFY_NEW_ORDER_WEBHOOK', error: ''
+        lastSentPhone: phone, metaMessageId: sent.messageId,
+        templateName: META_ORDER_CONFIRMATION_TEMPLATE,
+        source: 'META_TEMPLATE_SHOPIFY_NEW_ORDER_WEBHOOK', error: ''
       }
     }, { merge: true });
     await saveWhatsAppAutomationLog('ORDER_CONFIRMATION', {
@@ -1968,38 +2019,17 @@ async function processWhatsAppBulkConfirmationQueue(jobId, orderIds, template) {
         continue;
       }
 
-      const message = buildWhatsAppConfirmationMessage(order, template, requestedId);
-      console.log(`WhatsApp confirmation: order=${requestedId}, firestoreDoc=${orderDoc.id}, product="${productName}"`);
+      console.log(`Meta template confirmation: order=${requestedId}, firestoreDoc=${orderDoc.id}, product="${productName}"`);
 
       attemptedProviderSend = true;
-      const crmResponse = await sendWhatsAppThroughGlobalQueue(
-        `${WACRM_API_BASE_URL}/api/enviar-texto/${encodeURIComponent(WACRM_API_TOKEN)}`,
-        { phone, message },
-        {
-          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-          timeout: 30000,
-          queueMeta: { type: 'ORDER_CONFIRMATION', orderId: requestedId, customerName: order.customerName }
-        }
-      );
-
-      if (crmResponse.data?.success !== true) {
-        await orderDoc.ref.set({ whatsappConfirmation: {
-          status: 'FAILED', failedAt: FieldValue.serverTimestamp(),
-          error: crmResponse.data?.message || 'WhatsApp provider rejected the message.'
-        } }, { merge: true });
-        recordResult({
-          shopifyOrderId: requestedId,
-          status: 'FAILED',
-          error: crmResponse.data?.message || 'WhatsApp provider rejected the message.'
-        });
-        continue;
-      }
+      const sent = await sendMetaOrderConfirmationTemplate(phone, order.customerName || 'Customer', requestedId);
 
       await orderDoc.ref.set({
         whatsappConfirmation: {
           lastSentAt: FieldValue.serverTimestamp(),
           lastSentPhone: phone,
-          lastMessage: message,
+          metaMessageId: sent.messageId,
+          templateName: META_ORDER_CONFIRMATION_TEMPLATE,
           lastProductName: productName,
           status: 'SENT',
           error: ''
