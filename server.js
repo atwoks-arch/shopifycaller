@@ -3256,5 +3256,13 @@ app.listen(PORT, () => {
   console.log(`🚀 ATWOK Backend running on port ${PORT}`);
   console.log(`🩺 ATWOK API build: ${ATWOK_API_BUILD}`);
   console.log('📲 WhatsApp tracking route: POST /api/whatsapp/tracking/send');
-  registerTelegramWebhook();
+  // Telegram registration is a background task. A temporary network/DNS
+  // failure (for example, an unreachable IPv6 route on the host) must not
+  // crash the entire ATWOK backend after the HTTP server has started.
+  registerTelegramWebhook().catch(error => {
+    console.error(
+      '⚠️ Automatic Telegram webhook registration failed; backend will stay online. You can retry using the protected registration route:',
+      error?.response?.data || error?.message || error
+    );
+  });
 });
