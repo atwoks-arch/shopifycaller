@@ -32,7 +32,7 @@ app.use(express.json({
 }));
 
 // Deployment diagnostic: open /api/health to confirm which backend build is live.
-const ATWOK_API_BUILD = 'atwok-meta-confirmation-template-test-v1';
+const ATWOK_API_BUILD = 'atwok-meta-confirmation-template-test-v2';
 app.get('/api/health', (req, res) => {
   res.status(200).json({
     success: true,
@@ -46,27 +46,26 @@ app.get('/api/health', (req, res) => {
 // FIREBASE
 // ============================================================
 
-// Main Firebase credentials (ATWOK order-calling database).
-// Render can provide the JSON through either supported environment-variable
-// name below. The local JSON file is retained as a development fallback.
-const serviceAccountJson =
+// Main Firebase project: atwokcaller.
+// Render currently stores this JSON in the environment variable named
+// `serviceAccountKey.json`. The conventional variable name is also supported.
+const mainServiceAccountJson =
   process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
   process.env['serviceAccountKey.json'];
 
-const serviceAccount = serviceAccountJson
-  ? JSON.parse(serviceAccountJson)
+const serviceAccount = mainServiceAccountJson
+  ? JSON.parse(mainServiceAccountJson)
   : require('./serviceAccountKey.json');
 
 if (serviceAccount.project_id !== 'atwokcaller') {
-  throw new Error(
-    `Main Firebase credential must belong to atwokcaller; received: ${serviceAccount.project_id || 'unknown project'}.`
-  );
+  throw new Error('Main Firebase service account must belong to atwokcaller.');
 }
 
 const defaultFirebaseApp = getApps().find(firebaseApp => firebaseApp.name === '[DEFAULT]');
 if (!defaultFirebaseApp) {
   initializeApp({
-    credential: cert(serviceAccount)
+    credential: cert(serviceAccount),
+    projectId: 'atwokcaller'
   });
 }
 
@@ -196,11 +195,11 @@ async function saveOrUpdateOrder(newOrder) {
       customerName: hasManualEdits ? existingOrder.customerName : newOrder.customerName,
       phone: hasManualEdits ? existingOrder.phone : newOrder.phone,
       address: hasManualEdits ? existingOrder.address : newOrder.address,
-      receiverAddress1: hasManualEdits ? existingOrder.receiverAddress1 : (newOrder.receiverAddress1 || ''),
-      receiverAddress2: hasManualEdits ? existingOrder.receiverAddress2 : (newOrder.receiverAddress2 || ''),
-      receiverCity: hasManualEdits ? existingOrder.receiverCity : (newOrder.receiverCity || ''),
-      receiverState: hasManualEdits ? existingOrder.receiverState : (newOrder.receiverState || ''),
-      receiverPincode: hasManualEdits ? existingOrder.receiverPincode : (newOrder.receiverPincode || ''),
+      receiverAddress1: hasManualEdits ? (existingOrder.receiverAddress1 ?? newOrder.receiverAddress1 ?? '') : (newOrder.receiverAddress1 || ''),
+      receiverAddress2: hasManualEdits ? (existingOrder.receiverAddress2 ?? newOrder.receiverAddress2 ?? '') : (newOrder.receiverAddress2 || ''),
+      receiverCity: hasManualEdits ? (existingOrder.receiverCity ?? newOrder.receiverCity ?? '') : (newOrder.receiverCity || ''),
+      receiverState: hasManualEdits ? (existingOrder.receiverState ?? newOrder.receiverState ?? '') : (newOrder.receiverState || ''),
+      receiverPincode: hasManualEdits ? (existingOrder.receiverPincode ?? newOrder.receiverPincode ?? '') : (newOrder.receiverPincode || ''),
       product: hasManualEdits ? existingOrder.product : newOrder.product,
       lineItems: hasManualEdits && Array.isArray(existingOrder.lineItems) && existingOrder.lineItems.length
         ? existingOrder.lineItems
