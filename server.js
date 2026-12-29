@@ -139,8 +139,11 @@ app.post('/api/meta/whatsapp/webhook', async (req, res) => {
         const statuses = Array.isArray(value.statuses) ? value.statuses : [];
 
         for (const message of messages) {
+          // Meta inbound messages always identify the customer in message.from.
           writes.push(db.collection('metaWhatsAppMessages').add({
+            direction: 'incoming',
             message,
+            phone: message.from || '',
             metadata: value.metadata || null,
             contacts: value.contacts || [],
             phoneNumberId: value.metadata?.phone_number_id || '',
@@ -835,6 +838,25 @@ app.post('/api/meta/whatsapp/send-text', requireWhatsAppHubSessionOnly, async (r
       console.error('Meta WhatsApp API returned no message ID:', response.data);
       return res.status(502).json({ success: false, message: 'Meta did not confirm the message send.' });
     }
+
+    // Persist the Meta-accepted outgoing message so the inbox can render it
+    // on the right and retain it after reload. Only save after Meta returns an ID.
+    await db.collection('metaWhatsAppMessages').doc(`out_${messageId.replace(/\//g, '_')}`).set({
+      direction: 'outgoing',
+      phone: to,
+      to,
+      messageId,
+      message: {
+        id: messageId,
+        from: META_WHATSAPP_PHONE_NUMBER_ID,
+        to,
+        timestamp: String(Math.floor(Date.now() / 1000)),
+        type: 'text',
+        text: { body: message }
+      },
+      phoneNumberId: META_WHATSAPP_PHONE_NUMBER_ID,
+      receivedAt: FieldValue.serverTimestamp()
+    });
 
     console.log(`Meta WhatsApp text accepted: recipient=${to}, messageId=${messageId}`);
     return res.status(200).json({
