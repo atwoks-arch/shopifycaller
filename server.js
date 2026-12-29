@@ -446,8 +446,10 @@ function normalizeWhatsAppPhone(phone) {
 // ============================================================
 // GLOBAL WHATSAPP AUTOMATION CONTROL + SHARED DYNAMIC SEND QUEUE
 // ============================================================
-const WHATSAPP_GLOBAL_GAP_MS = 60 * 1000;
-const WHATSAPP_BACKLOG_EXTRA_MS = 10 * 1000;
+// All WhatsApp automations send without a scheduled inter-message gap.
+// Keep the shared Firestore in-flight lock and duplicate protections intact.
+const WHATSAPP_GLOBAL_GAP_MS = 0;
+const WHATSAPP_BACKLOG_EXTRA_MS = 0;
 const whatsappControlRef = db.collection('systemSettings').doc('whatsappAutomationControl');
 const whatsappQueueRef = db.collection('systemSettings').doc('whatsappGlobalSendQueue');
 const whatsappQueueTicketsRef = whatsappQueueRef.collection('tickets');
@@ -492,8 +494,13 @@ async function sendWhatsAppThroughGlobalQueue(url, payload, config = {}) {
 
       const now = Date.now();
       const queueData = queueSnap.exists ? queueSnap.data() || {} : {};
+      // Ignore any future nextSendAtMs left by the previous 60-second queue
+      // configuration. With both gap values at zero, new messages can reserve
+      // a send slot immediately instead of inheriting an old scheduled delay.
       const nextAt = Number(queueData.nextSendAtMs || 0);
-      const sendAt = Math.max(now, nextAt);
+      const sendAt = WHATSAPP_GLOBAL_GAP_MS === 0
+        ? now
+        : Math.max(now, nextAt);
       const waitingCount = Math.max(0, Number(queueData.pendingCount || 0));
       const gapForFollowingJob = WHATSAPP_GLOBAL_GAP_MS + (waitingCount * WHATSAPP_BACKLOG_EXTRA_MS);
       const isWaiting = sendAt > now;
