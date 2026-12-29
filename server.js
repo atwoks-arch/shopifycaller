@@ -473,9 +473,9 @@ function safeQueueText(value, max = 120) {
   return String(value || '').trim().slice(0, max);
 }
 
-// Every WACRM send reserves one shared Firestore slot. The first message can
-// send immediately. Each waiting message adds 10 seconds to the next slot's gap:
-// 2nd = 60s, 3rd = 70s, 4th = 80s, and so on while jobs are waiting.
+// Every WACRM send reserves a shared Firestore slot and can send immediately.
+// There is no scheduled inter-message gap or backlog delay. The in-flight lock
+// only prevents overlapping provider requests across backend instances.
 async function sendWhatsAppThroughGlobalQueue(url, payload, config = {}) {
   const queueMeta = config.queueMeta || {};
   const requestConfig = { ...config };
@@ -496,9 +496,8 @@ async function sendWhatsAppThroughGlobalQueue(url, payload, config = {}) {
 
       const now = Date.now();
       const queueData = queueSnap.exists ? queueSnap.data() || {} : {};
-      // Ignore any future nextSendAtMs left by the previous 60-second queue
-      // configuration. With both gap values at zero, new messages can reserve
-      // a send slot immediately instead of inheriting an old scheduled delay.
+      // Queue gap is disabled: every new message reserves an immediate send slot.
+      // Keep the in-flight lease below only as a concurrency/duplicate-send guard.
       const nextAt = Number(queueData.nextSendAtMs || 0);
       const sendAt = WHATSAPP_GLOBAL_GAP_MS === 0
         ? now
@@ -1946,8 +1945,7 @@ async function sendAutomaticOrderConfirmation(orderDocId) {
   }
 }
 
-const WHATSAPP_BULK_SEND_DELAY_MS = WHATSAPP_GLOBAL_GAP_MS;
-const waitForWhatsAppSendSlot = ms => new Promise(resolve => setTimeout(resolve, ms));
+const WHATSAPP_BULK_SEND_DELAY_MS = 0; // No intentional delay between bulk messages.
 
 const whatsappJobs = new Map();
 
