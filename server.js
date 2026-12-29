@@ -1831,6 +1831,29 @@ async function sendAutomaticOrderConfirmation(orderDocId) {
   const orderId = String(order.shopifyOrderId || order.orderId || orderDocId);
   try {
     const sent = await sendMetaOrderConfirmationTemplate(phone, order.customerName || 'Customer', orderId);
+    // Save the accepted template message to the same collection used by the inbox.
+    // This makes automatic Shopify confirmations visible as outgoing chat bubbles.
+    await db.collection('metaWhatsAppMessages').doc(`out_${sent.messageId.replace(/\//g, '_')}`).set({
+      direction: 'outgoing',
+      phone,
+      to: phone,
+      messageId: sent.messageId,
+      message: {
+        id: sent.messageId,
+        from: META_WHATSAPP_PHONE_NUMBER_ID,
+        to: phone,
+        timestamp: String(Math.floor(Date.now() / 1000)),
+        type: 'template',
+        template: {
+          name: META_ORDER_CONFIRMATION_TEMPLATE,
+          language: { code: META_ORDER_CONFIRMATION_LANGUAGE },
+          bodyParameters: [String(order.customerName || 'Customer'), orderId]
+        }
+      },
+      phoneNumberId: META_WHATSAPP_PHONE_NUMBER_ID,
+      receivedAt: FieldValue.serverTimestamp()
+    });
+
     await orderRef.set({
       whatsappConfirmation: {
         status: 'SENT', sentAt: FieldValue.serverTimestamp(),
