@@ -130,7 +130,6 @@ app.post('/api/meta/whatsapp/webhook', async (req, res) => {
     // and future automation. Keep the existing WACRM queue and routes untouched.
     const entries = Array.isArray(body.entry) ? body.entry : [];
     const writes = [];
-    const confirmationActions = [];
 
     for (const entry of entries) {
       const changes = Array.isArray(entry.changes) ? entry.changes : [];
@@ -140,31 +139,16 @@ app.post('/api/meta/whatsapp/webhook', async (req, res) => {
         const statuses = Array.isArray(value.statuses) ? value.statuses : [];
 
         for (const message of messages) {
-          // Meta inbound messages always identify the customer in message.from.
           writes.push(db.collection('metaWhatsAppMessages').add({
-            direction: 'incoming',
             message,
-            phone: message.from || '',
             metadata: value.metadata || null,
             contacts: value.contacts || [],
             phoneNumberId: value.metadata?.phone_number_id || '',
             wabaId: entry.id || '',
             receivedAt: FieldValue.serverTimestamp()
           }));
-
-          // Template quick replies may arrive as an interactive button_reply or
-          // as a legacy button payload. Match the reply to the exact template
-          // message via context.id so the correct Shopify order is updated.
-          const buttonPayload = String(
-            message.interactive?.button_reply?.id || message.button?.payload || ''
-          ).trim();
-          if (buttonPayload === 'CONFIRM_ORDER' && message.context?.id && message.from) {
-            confirmationActions.push({
-              phone: String(message.from),
-              contextMessageId: String(message.context.id),
-              replyMessageId: String(message.id || '')
-            });
-          }
+          // Process exact Meta quick-reply payloads only; typed YES is ignored.
+          writes.push(processMetaOrderButtonReply(message, value.metadata || null));
         }
 
         for (const status of statuses) {
@@ -179,14 +163,7 @@ app.post('/api/meta/whatsapp/webhook', async (req, res) => {
     }
 
     if (writes.length) await Promise.all(writes);
-    for (const action of confirmationActions) {
-      setImmediate(() => {
-        handleCustomerOrderConfirmation(action).catch(error => {
-          console.error('Customer order-confirmation button handler failed:', error?.message || error);
-        });
-      });
-    }
-    console.log(`Meta WhatsApp webhook received: ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}, ${writes.length} event(s), ${confirmationActions.length} confirmation button(s).`);
+    console.log(`Meta WhatsApp webhook received: ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}, ${writes.length} event(s).`);
     return res.sendStatus(200);
   } catch (error) {
     console.error('Meta WhatsApp webhook handler failed:', error?.message || error);
@@ -860,25 +837,6 @@ app.post('/api/meta/whatsapp/send-text', requireWhatsAppHubSessionOnly, async (r
       console.error('Meta WhatsApp API returned no message ID:', response.data);
       return res.status(502).json({ success: false, message: 'Meta did not confirm the message send.' });
     }
-
-    // Persist the Meta-accepted outgoing message so the inbox can render it
-    // on the right and retain it after reload. Only save after Meta returns an ID.
-    await db.collection('metaWhatsAppMessages').doc(`out_${messageId.replace(/\//g, '_')}`).set({
-      direction: 'outgoing',
-      phone: to,
-      to,
-      messageId,
-      message: {
-        id: messageId,
-        from: META_WHATSAPP_PHONE_NUMBER_ID,
-        to,
-        timestamp: String(Math.floor(Date.now() / 1000)),
-        type: 'text',
-        text: { body: message }
-      },
-      phoneNumberId: META_WHATSAPP_PHONE_NUMBER_ID,
-      receivedAt: FieldValue.serverTimestamp()
-    });
 
     console.log(`Meta WhatsApp text accepted: recipient=${to}, messageId=${messageId}`);
     return res.status(200).json({
@@ -1813,113 +1771,80 @@ async function sendMetaOrderConfirmationTemplate(phone, customerName, orderId) {
   return { messageId, to, response: response.data };
 }
 
-async function handleCustomerOrderConfirmation(action) {
-  const phone = normalizeWhatsAppPhone(action.phone);
-  const contextMessageId = String(action.contextMessageId || '').trim();
-  if (!phone || !contextMessageId) return { success: false, reason: 'Missing customer phone or template message ID.' };
+const META_ORDER_BUTTON_REPLIES = {
+  CONFIRM_ORDER: `Your order has been confirmed successfully! 🎉\n\nYour parcel is expected to be delivered within 2–3 days.\n\nThank you for choosing ATWOK! ❤️`,
+  CANCEL_ORDER: `We're sorry to hear that you'd like to cancel your order. ❤️\n\nYour cancellation request has been received.\n\nMay we know if there's any particular reason for cancelling? Is there anything we can help you with?\n\nWe're always happy to assist you!\n\nThank you for considering ATWOK. 🙏`
+};
 
-  // The context ID is the Meta message ID of the original order-confirmation
-  // template. This prevents a customer's reply from confirming another order.
-  const matchingOrders = await db.collection('orders')
-    .where('whatsappConfirmation.metaMessageId', '==', contextMessageId)
-    .limit(1)
-    .get();
-  if (matchingOrders.empty) {
-    console.warn(`CONFIRM_ORDER reply could not be matched to an order: ${contextMessageId}`);
-    return { success: false, reason: 'No matching order confirmation was found.' };
-  }
-
-  const orderDoc = matchingOrders.docs[0];
-  const orderRef = orderDoc.ref;
-  const claim = await db.runTransaction(async transaction => {
-    const fresh = await transaction.get(orderRef);
-    if (!fresh.exists) return { allowed: false, reason: 'Order no longer exists.' };
-    const order = fresh.data() || {};
-    const confirmation = order.whatsappConfirmation || {};
-    const expectedPhone = normalizeWhatsAppPhone(confirmation.lastSentPhone || '');
-    if (!expectedPhone || expectedPhone !== phone) {
-      return { allowed: false, reason: 'Reply phone does not match the order recipient.' };
-    }
-    if (confirmation.customerReplyStatus === 'SENT' || confirmation.customerReplyStatus === 'SENDING') {
-      return { allowed: false, reason: `Confirmation reply is already ${confirmation.customerReplyStatus}.` };
-    }
-    transaction.set(orderRef, {
-      whatsappConfirmation: {
-        customerConfirmed: true,
-        customerConfirmedAt: FieldValue.serverTimestamp(),
-        customerReplyStatus: 'SENDING',
-        customerReplyMessageId: action.replyMessageId || '',
-        customerReplyError: ''
-      }
-    }, { merge: true });
-    return { allowed: true, order };
-  });
-
-  if (!claim.allowed) {
-    console.log(`Customer confirmation reply skipped for ${orderDoc.id}: ${claim.reason}`);
-    return { success: false, skipped: true, reason: claim.reason };
-  }
-
-  const replyText = 'Your order has been confirmed successfully! 🎉\n\nYour parcel is expected to be delivered within 2–3 days.\n\nThank you for choosing ATWOK! ❤️';
+async function sendMetaOrderButtonReply(phone, body) {
+  if (!META_WHATSAPP_ACCESS_TOKEN || !META_WHATSAPP_PHONE_NUMBER_ID) throw new Error('Meta WhatsApp is not configured.');
+  const to = normalizeWhatsAppPhone(phone);
   const graphVersion = META_GRAPH_API_VERSION.replace(/^\/+|\/+$/g, '');
   const endpoint = `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(META_WHATSAPP_PHONE_NUMBER_ID)}/messages`;
+  const response = await axios.post(endpoint, {
+    messaging_product: 'whatsapp', recipient_type: 'individual', to,
+    type: 'text', text: { preview_url: false, body }
+  }, {
+    headers: { Authorization: `Bearer ${META_WHATSAPP_ACCESS_TOKEN}`, 'Content-Type': 'application/json' }, timeout: 30000
+  });
+  const messageId = response.data?.messages?.[0]?.id || '';
+  if (!messageId) throw new Error('Meta did not confirm the button-reply message send.');
+  await db.collection('metaWhatsAppMessages').add({
+    direction: 'outgoing', to, phone: to, messageId,
+    message: { id: messageId, from: META_WHATSAPP_PHONE_NUMBER_ID, to,
+      timestamp: String(Math.floor(Date.now() / 1000)), type: 'text', text: { body } },
+    phoneNumberId: META_WHATSAPP_PHONE_NUMBER_ID,
+    source: 'META_ORDER_QUICK_REPLY_AUTOMATION', receivedAt: FieldValue.serverTimestamp()
+  });
+  return { messageId, to };
+}
+
+async function processMetaOrderButtonReply(message) {
+  const payload = String(message?.button?.payload || message?.interactive?.button_reply?.id || '').trim().toUpperCase();
+  if (!Object.prototype.hasOwnProperty.call(META_ORDER_BUTTON_REPLIES, payload)) return;
+  const originalTemplateMessageId = String(message?.context?.id || '').trim();
+  if (!originalTemplateMessageId) { console.warn(`Ignoring ${payload}: original template message context is missing.`); return; }
+  let customerPhone;
+  try { customerPhone = normalizeWhatsAppPhone(message?.from || ''); }
+  catch { console.warn(`Ignoring ${payload}: invalid customer phone.`); return; }
+
+  const matches = await db.collection('orders').where('whatsappConfirmation.metaMessageId', '==', originalTemplateMessageId).limit(5).get();
+  const orderDoc = matches.docs.find(doc => {
+    try { return getWhatsAppOrderPhone(doc.data() || {}) === customerPhone; } catch { return false; }
+  });
+  if (!orderDoc) { console.warn(`No matching order for ${payload}, template ${originalTemplateMessageId}.`); return; }
+
+  const orderRef = orderDoc.ref;
+  const claimed = await db.runTransaction(async transaction => {
+    const fresh = await transaction.get(orderRef);
+    if (!fresh.exists) return false;
+    const data = fresh.data() || {};
+    const confirmation = data.whatsappConfirmation || {};
+    const previous = confirmation.buttonReply || {};
+    if (previous.status === 'SENDING' || previous.status === 'SENT' || confirmation.metaMessageId !== originalTemplateMessageId) return false;
+    transaction.set(orderRef, { whatsappConfirmation: {
+      ...confirmation,
+      status: payload === 'CONFIRM_ORDER' ? 'CONFIRMED' : 'CANCELLATION_REQUESTED',
+      buttonReply: { payload, status: 'SENDING', receivedAt: FieldValue.serverTimestamp(), inboundMessageId: String(message?.id || '') }
+    } }, { merge: true });
+    return true;
+  });
+  if (!claimed) return;
 
   try {
-    const response = await axios.post(endpoint, {
-      messaging_product: 'whatsapp',
-      recipient_type: 'individual',
-      to: phone,
-      type: 'text',
-      text: { preview_url: false, body: replyText }
-    }, {
-      headers: {
-        Authorization: `Bearer ${META_WHATSAPP_ACCESS_TOKEN}`,
-        'Content-Type': 'application/json'
-      },
-      timeout: 30000
-    });
-
-    const messageId = response.data?.messages?.[0]?.id || '';
-    if (!messageId) throw new Error('Meta did not return a message ID for the confirmation reply.');
-
-    await db.collection('metaWhatsAppMessages').doc(`out_${messageId.replace(/\//g, '_')}`).set({
-      direction: 'outgoing',
-      phone,
-      to: phone,
-      messageId,
-      message: {
-        id: messageId,
-        from: META_WHATSAPP_PHONE_NUMBER_ID,
-        to: phone,
-        timestamp: String(Math.floor(Date.now() / 1000)),
-        type: 'text',
-        text: { body: replyText }
-      },
-      phoneNumberId: META_WHATSAPP_PHONE_NUMBER_ID,
-      receivedAt: FieldValue.serverTimestamp()
-    });
-
-    await orderRef.set({
-      whatsappConfirmation: {
-        customerReplyStatus: 'SENT',
-        customerReplySentAt: FieldValue.serverTimestamp(),
-        customerReplyMetaMessageId: messageId,
-        customerReplyError: ''
-      }
-    }, { merge: true });
-    console.log(`Customer confirmed Shopify order ${claim.order.shopifyOrderId || orderDoc.id}; delivery reply sent to ${phone}.`);
-    return { success: true, messageId };
+    const sent = await sendMetaOrderButtonReply(customerPhone, META_ORDER_BUTTON_REPLIES[payload]);
+    await orderRef.set({ whatsappConfirmation: { buttonReply: {
+      payload, status: 'SENT', sentAt: FieldValue.serverTimestamp(),
+      inboundMessageId: String(message?.id || ''), metaMessageId: sent.messageId
+    } } }, { merge: true });
+    console.log(`ATWOK order button reply sent: ${payload}, order=${orderDoc.id}`);
   } catch (error) {
-    const detail = error?.response?.data?.error?.message || error?.message || 'Confirmation reply failed.';
-    await orderRef.set({
-      whatsappConfirmation: {
-        customerReplyStatus: 'FAILED',
-        customerReplyError: detail,
-        customerReplyFailedAt: FieldValue.serverTimestamp()
-      }
-    }, { merge: true }).catch(saveError => console.error('Could not save customer confirmation reply failure:', saveError?.message || saveError));
-    console.error(`Could not send delivery confirmation reply for order ${orderDoc.id}:`, detail);
-    return { success: false, error: detail };
+    await orderRef.set({ whatsappConfirmation: { buttonReply: {
+      payload, status: 'FAILED', failedAt: FieldValue.serverTimestamp(),
+      error: error?.response?.data?.error?.message || error?.message || 'Reply send failed.'
+    } } }, { merge: true });
+    console.error(`ATWOK order button reply failed for ${orderDoc.id}:`, error?.response?.data || error?.message || error);
+    throw error;
   }
 }
 
@@ -1963,29 +1888,6 @@ async function sendAutomaticOrderConfirmation(orderDocId) {
   const orderId = String(order.shopifyOrderId || order.orderId || orderDocId);
   try {
     const sent = await sendMetaOrderConfirmationTemplate(phone, order.customerName || 'Customer', orderId);
-    // Save the accepted template message to the same collection used by the inbox.
-    // This makes automatic Shopify confirmations visible as outgoing chat bubbles.
-    await db.collection('metaWhatsAppMessages').doc(`out_${sent.messageId.replace(/\//g, '_')}`).set({
-      direction: 'outgoing',
-      phone,
-      to: phone,
-      messageId: sent.messageId,
-      message: {
-        id: sent.messageId,
-        from: META_WHATSAPP_PHONE_NUMBER_ID,
-        to: phone,
-        timestamp: String(Math.floor(Date.now() / 1000)),
-        type: 'template',
-        template: {
-          name: META_ORDER_CONFIRMATION_TEMPLATE,
-          language: { code: META_ORDER_CONFIRMATION_LANGUAGE },
-          bodyParameters: [String(order.customerName || 'Customer'), orderId]
-        }
-      },
-      phoneNumberId: META_WHATSAPP_PHONE_NUMBER_ID,
-      receivedAt: FieldValue.serverTimestamp()
-    });
-
     await orderRef.set({
       whatsappConfirmation: {
         status: 'SENT', sentAt: FieldValue.serverTimestamp(),
