@@ -32,13 +32,13 @@ app.use(express.json({
 }));
 
 // Deployment diagnostic: open /api/health to confirm which backend build is live.
-const ATWOK_API_BUILD = 'atwok-meta-confirmation-template-test-v2';
+const ATWOK_API_BUILD = 'atwok-meta-dispatch-template-v1';
 app.get('/api/health', (req, res) => {
   res.status(200).json({
     success: true,
     service: 'ATWOK Backend',
     build: ATWOK_API_BUILD,
-    metaWhatsAppSendRoute: 'POST /api/meta/whatsapp/send-text', metaOrderConfirmationTemplate: META_ORDER_CONFIRMATION_TEMPLATE, trackingWhatsAppRoute: 'POST /api/whatsapp/tracking/send', rtoWhatsAppRoute: 'POST /api/whatsapp/rto/send', automationRoutes: true, trackingFirebaseReady, telegramExpenseCaptureConfigured: telegramConfigured()
+    metaWhatsAppSendRoute: 'POST /api/meta/whatsapp/send-text', metaOrderConfirmationTemplate: META_ORDER_CONFIRMATION_TEMPLATE, metaOrderDispatchTemplate: META_ORDER_DISPATCH_TEMPLATE, trackingWhatsAppRoute: 'POST /api/whatsapp/tracking/send', rtoWhatsAppRoute: 'POST /api/whatsapp/rto/send', automationRoutes: true, trackingFirebaseReady, telegramExpenseCaptureConfigured: telegramConfigured()
   });
 });
 
@@ -1770,6 +1770,62 @@ async function sendMetaOrderConfirmationTemplate(phone, customerName, orderId) {
   return { messageId, to, response: response.data };
 }
 
+const META_ORDER_DISPATCH_TEMPLATE = 'atwok_order_dispatched';
+const META_ORDER_DISPATCH_LANGUAGE = 'en';
+
+// Sends the approved dispatch template. Body variables:
+// {{1}} customer name, {{2}} Shopify order number, {{3}} India Post tracking ID.
+// The approved URL button is https://speedpost.live/s/{{1}}, so Meta receives
+// only the dynamic tracking-ID suffix as the button parameter.
+async function sendMetaOrderDispatchTemplate(phone, customerName, orderId, trackingId) {
+  if (!META_WHATSAPP_ACCESS_TOKEN || !META_WHATSAPP_PHONE_NUMBER_ID) {
+    throw new Error('Meta WhatsApp is not configured. Add META_WHATSAPP_ACCESS_TOKEN and META_WHATSAPP_PHONE_NUMBER_ID in Render.');
+  }
+
+  const safeTrackingId = String(trackingId || '').trim();
+  if (!safeTrackingId) throw new Error('Tracking ID is required for the dispatch template.');
+
+  const to = normalizeWhatsAppPhone(phone);
+  const graphVersion = META_GRAPH_API_VERSION.replace(/^\/+|\/+$/g, '');
+  const endpoint = `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(META_WHATSAPP_PHONE_NUMBER_ID)}/messages`;
+  const response = await axios.post(endpoint, {
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to,
+    type: 'template',
+    template: {
+      name: META_ORDER_DISPATCH_TEMPLATE,
+      language: { code: META_ORDER_DISPATCH_LANGUAGE },
+      components: [
+        {
+          type: 'body',
+          parameters: [
+            { type: 'text', text: String(customerName || 'Customer') },
+            { type: 'text', text: String(orderId || '') },
+            { type: 'text', text: safeTrackingId }
+          ]
+        },
+        {
+          type: 'button',
+          sub_type: 'url',
+          index: '0',
+          parameters: [{ type: 'text', text: safeTrackingId }]
+        }
+      ]
+    }
+  }, {
+    headers: {
+      Authorization: `Bearer ${META_WHATSAPP_ACCESS_TOKEN}`,
+      'Content-Type': 'application/json'
+    },
+    timeout: 30000
+  });
+
+  const messageId = response.data?.messages?.[0]?.id || '';
+  if (!messageId) throw new Error('Meta did not confirm the dispatch template send.');
+  return { messageId, to, response: response.data };
+}
+
 const META_ORDER_BUTTON_REPLIES = {
   CONFIRM_ORDER: `Your order has been confirmed successfully! 🎉\n\nYour parcel is expected to be delivered within 2–3 days.\n\nThank you for choosing ATWOK! ❤️`,
   CANCEL_ORDER: `We're sorry to hear that you'd like to cancel your order. ❤️\n\nYour cancellation request has been received.\n\nMay we know if there's any particular reason for cancelling? Is there anything we can help you with?\n\nWe're always happy to assist you!\n\nThank you for considering ATWOK. 🙏`
@@ -2680,25 +2736,14 @@ async function processTrackingWhatsAppQueue(jobId, orderDocIds) {
       const phone = claim.phone;
       const productName = claim.productName;
 
-      const message = buildTrackingDispatchMessage(order, trackingId);
       attemptedProviderSend = true;
-
-      const crmResponse = await sendWhatsAppThroughGlobalQueue(
-        `${WACRM_API_BASE_URL}/api/enviar-texto/${encodeURIComponent(WACRM_API_TOKEN)}`,
-        { phone, message },
-        {
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json'
-          },
-          timeout: 30000,
-          queueMeta: { type: 'DISPATCH', barcodeId: trackingId, orderId: order.shopifyOrderId || order.orderId || orderDocId, customerName: order.customerName }
-        }
+      const orderId = String(order.shopifyOrderId || order.orderId || orderDocId).trim();
+      const sent = await sendMetaOrderDispatchTemplate(
+        phone,
+        order.customerName || 'Customer',
+        orderId,
+        trackingId
       );
-
-      if (crmResponse.data?.success !== true) {
-        throw new Error(crmResponse.data?.message || 'WhatsApp provider rejected the tracking message.');
-      }
 
       await orderRef.set({
         trackingWhatsApp: {
@@ -2706,8 +2751,11 @@ async function processTrackingWhatsAppQueue(jobId, orderDocIds) {
           pendingTrackingId: '',
           lastSentAt: FieldValue.serverTimestamp(),
           lastSentPhone: phone,
-          lastMessage: message,
+          lastMessage: `Meta template: ${META_ORDER_DISPATCH_TEMPLATE}`,
           lastProductName: productName,
+          templateName: META_ORDER_DISPATCH_TEMPLATE,
+          metaMessageId: sent.messageId,
+          provider: 'meta',
           status: 'SENT',
           error: ''
         }
@@ -2717,6 +2765,9 @@ async function processTrackingWhatsAppQueue(jobId, orderDocIds) {
         orderDocId,
         trackingId,
         status: 'SENT',
+        provider: 'meta',
+        templateName: META_ORDER_DISPATCH_TEMPLATE,
+        metaMessageId: sent.messageId,
         customerName: order.customerName || '',
         phone,
         product: productName
