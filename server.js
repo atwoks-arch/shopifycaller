@@ -891,6 +891,41 @@ app.get('/api/meta/whatsapp/media/:mediaId', requireWhatsAppHubSessionOnly, asyn
   }
 });
 
+async function saveMetaOutgoingMessage({ to, messageId, type = 'text', body = '', source = 'META_WHATSAPP_HUB', templateName = '', templateButtonText = '', templateButtonUrl = '', templateParameters = [] }) {
+  if (!to || !messageId) return;
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const message = {
+    id: messageId,
+    from: META_WHATSAPP_PHONE_NUMBER_ID,
+    to,
+    timestamp,
+    type,
+    ...(type === 'text' || type === 'template' ? { text: { body: String(body || '') } } : {}),
+    ...(type === 'template' ? {
+      template: {
+        name: templateName,
+        bodyParameters: templateParameters.map(value => String(value)),
+        buttonText: templateButtonText
+      },
+      templateButtonText,
+      templateButtonUrl
+    } : {})
+  };
+  await db.collection('metaWhatsAppMessages').add({
+    direction: 'outgoing',
+    to,
+    phone: to,
+    messageId,
+    message,
+    ...(templateName ? { templateName } : {}),
+    ...(templateButtonText ? { templateButtonText } : {}),
+    ...(templateButtonUrl ? { templateButtonUrl } : {}),
+    phoneNumberId: META_WHATSAPP_PHONE_NUMBER_ID,
+    source,
+    receivedAt: FieldValue.serverTimestamp()
+  });
+}
+
 app.post('/api/meta/whatsapp/send-text', requireWhatsAppHubSessionOnly, async (req, res) => {
   try {
     if (!META_WHATSAPP_ACCESS_TOKEN || !META_WHATSAPP_PHONE_NUMBER_ID) {
@@ -932,6 +967,14 @@ app.post('/api/meta/whatsapp/send-text', requireWhatsAppHubSessionOnly, async (r
       console.error('Meta WhatsApp API returned no message ID:', response.data);
       return res.status(502).json({ success: false, message: 'Meta did not confirm the message send.' });
     }
+
+    await saveMetaOutgoingMessage({
+      to,
+      messageId,
+      type: 'text',
+      body: message,
+      source: 'META_WHATSAPP_HUB_MANUAL_TEXT'
+    });
 
     console.log(`Meta WhatsApp text accepted: recipient=${to}, messageId=${messageId}`);
     return res.status(200).json({
@@ -1863,6 +1906,15 @@ async function sendMetaOrderConfirmationTemplate(phone, customerName, orderId) {
 
   const messageId = response.data?.messages?.[0]?.id || '';
   if (!messageId) throw new Error('Meta did not confirm the template message send.');
+  await saveMetaOutgoingMessage({
+    to,
+    messageId,
+    type: 'template',
+    body: `ATWOK order confirmation template sent.\\nCustomer: ${String(customerName || 'Customer')}\\nOrder: ${String(orderId || '')}`,
+    templateName: META_ORDER_CONFIRMATION_TEMPLATE,
+    templateParameters: [customerName || 'Customer', orderId || ''],
+    source: 'META_ORDER_CONFIRMATION_TEMPLATE'
+  });
   return { messageId, to, response: response.data };
 }
 
@@ -1919,6 +1971,18 @@ async function sendMetaOrderDispatchTemplate(phone, customerName, orderId, track
 
   const messageId = response.data?.messages?.[0]?.id || '';
   if (!messageId) throw new Error('Meta did not confirm the dispatch template send.');
+  const renderedBody = `Hi ${String(customerName || 'Customer')},\\n\\nGood news! Your ATWOK order ${String(orderId || '')} has just been dispatched! 🎉\\n\\nYour tracking ID is ${safeTrackingId}.\\n\\nPlease note: Tracking information may take up to 24 hours to become available after dispatch.\\n\\nYou can track your shipment using the button below.\\n\\nThank you for shopping with ATWOK!`;
+  await saveMetaOutgoingMessage({
+    to,
+    messageId,
+    type: 'template',
+    body: renderedBody,
+    templateName: META_ORDER_DISPATCH_TEMPLATE,
+    templateParameters: [customerName || 'Customer', orderId || '', safeTrackingId],
+    templateButtonText: 'Track your order',
+    templateButtonUrl: `https://speedpost.live/s/${encodeURIComponent(safeTrackingId)}`,
+    source: 'META_ORDER_DISPATCH_TEMPLATE'
+  });
   return { messageId, to, response: response.data };
 }
 
