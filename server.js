@@ -32,7 +32,7 @@ app.use(express.json({
 }));
 
 // Deployment diagnostic: open /api/health to confirm which backend build is live.
-const ATWOK_API_BUILD = 'atwok-meta-dispatch-template-v2';
+const ATWOK_API_BUILD = 'atwok-meta-hold-template-v1';
 app.get('/api/health', (req, res) => {
   res.status(200).json({
     success: true,
@@ -1920,6 +1920,74 @@ async function sendMetaOrderConfirmationTemplate(phone, customerName, orderId, p
   return { messageId, to, response: response.data };
 }
 
+const META_ORDER_HOLD_TEMPLATE = 'atwok_order_on_hold';
+const META_ORDER_HOLD_LANGUAGE = 'en';
+
+// Sends the approved Meta Hold template. Body variables:
+// {{1}} customer name, {{2}} Shopify order ID, {{3}} product name.
+// The approved URL button uses https://speedpost.live/track?n={{1}};
+// Meta receives the India Post tracking ID as the dynamic URL parameter.
+async function sendMetaOrderHoldTemplate(phone, customerName, orderId, productName, trackingId) {
+  if (!META_WHATSAPP_ACCESS_TOKEN || !META_WHATSAPP_PHONE_NUMBER_ID) {
+    throw new Error('Meta WhatsApp is not configured. Add META_WHATSAPP_ACCESS_TOKEN and META_WHATSAPP_PHONE_NUMBER_ID in Render.');
+  }
+
+  const safeTrackingId = String(trackingId || '').trim();
+  if (!safeTrackingId) throw new Error('Tracking ID is required for the Hold template.');
+
+  const to = normalizeWhatsAppPhone(phone);
+  const graphVersion = META_GRAPH_API_VERSION.replace(/^\/+|\/+$/g, '');
+  const endpoint = `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(META_WHATSAPP_PHONE_NUMBER_ID)}/messages`;
+  const response = await axios.post(endpoint, {
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to,
+    type: 'template',
+    template: {
+      name: META_ORDER_HOLD_TEMPLATE,
+      language: { code: META_ORDER_HOLD_LANGUAGE },
+      components: [
+        {
+          type: 'body',
+          parameters: [
+            { type: 'text', text: String(customerName || 'Customer') },
+            { type: 'text', text: String(orderId || '') },
+            { type: 'text', text: String(productName || 'Product') }
+          ]
+        },
+        {
+          type: 'button',
+          sub_type: 'url',
+          index: '0',
+          parameters: [{ type: 'text', text: safeTrackingId }]
+        }
+      ]
+    }
+  }, {
+    headers: {
+      Authorization: `Bearer ${META_WHATSAPP_ACCESS_TOKEN}`,
+      'Content-Type': 'application/json'
+    },
+    timeout: 30000
+  });
+
+  const messageId = response.data?.messages?.[0]?.id || '';
+  if (!messageId) throw new Error('Meta did not confirm the Hold template send.');
+  const renderedBody = `⚠️ Hi ${String(customerName || 'Customer')},\n\nYour ATWOK order ${String(orderId || '')} is currently on hold at your local post office.\n\n📦 Product: ${String(productName || 'Product')}\n\n🚨 We kindly request you to collect your parcel from the post office as soon as possible.\n\n🔗 You can track your shipment using the button below to check the post office details.\n\nIf you need any assistance, please reply to this message.\n\nThank you,\nATWOK Team`;
+  await saveMetaOutgoingMessage({
+    to,
+    messageId,
+    type: 'template',
+    body: renderedBody,
+    templateName: META_ORDER_HOLD_TEMPLATE,
+    templateParameters: [customerName || 'Customer', orderId || '', productName || 'Product'],
+    templateButtonText: 'Track your order',
+    templateButtonUrl: `https://speedpost.live/track?n=${encodeURIComponent(safeTrackingId)}`,
+    source: 'META_ORDER_HOLD_TEMPLATE'
+  });
+  return { messageId, to, response: response.data };
+}
+
 const META_ORDER_DISPATCH_TEMPLATE = 'atwok_order_dispatched';
 const META_ORDER_DISPATCH_LANGUAGE = 'en';
 
@@ -2778,45 +2846,27 @@ app.post('/api/whatsapp/hold/send', requireWhatsAppHubSession, async (req, res) 
     const phone = getWhatsAppOrderPhone(order);
     const customerName = String(order.customerName || 'Customer').trim();
     const product = getExactWhatsAppProductName(order) || 'your order';
-    const amount = formatTrackingAmount(order.amount ?? order.revenue ?? order.price ?? '');
-    const paymentMode = String(order.paymentMode || (order.isPrepaid ? 'Prepaid' : 'COD')).trim();
-    const address = String(order.address || [
-      order.receiverAddress1, order.receiverAddress2, order.receiverCity,
-      order.receiverState, order.receiverPincode
-    ].filter(Boolean).join(', ')).trim();
-    const postOffice = String(order.postOffice || order.deliveryPostOffice || order.holdPostOffice || '').trim();
-    const trackingLink = `https://speedpost.live/track?n=${encodeURIComponent(trackingId)}`;
+    const orderId = String(order.orderId || order.shopifyOrderId || '').trim();
+    const sent = await sendMetaOrderHoldTemplate(phone, customerName, orderId, product, trackingId);
     const message =
-      `📦 ATWOK – PARCEL ON HOLD\n\n` +
-      `Hello ${customerName}! 👋\n\n` +
-      `Your parcel is currently on hold at the India Post delivery office.\n\n` +
-      `Product: ${product}\n` +
-      `Order ID: ${String(order.orderId || order.shopifyOrderId || '')}\n` +
-      `Tracking ID: ${trackingId}\n` +
-      `Amount: ₹${amount}\n` +
-      `Payment Mode: ${paymentMode}\n` +
-      (address ? `Delivery Address: ${address}\n` : '') +
-      (postOffice ? `Post Office: ${postOffice}\n` : '') +
-      `\nYou can track your parcel using this tracking link to check its latest post office location:\n${trackingLink}\n\n` +
-      `Please contact or visit the post office to collect your parcel.\n\n` +
-      `Thank you,\nTeam ATWOK ❤️`;
-
-    const response = await sendWhatsAppThroughGlobalQueue(
-      `${WACRM_API_BASE_URL}/api/enviar-texto/${encodeURIComponent(WACRM_API_TOKEN)}`,
-      { phone, message },
-      { headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, timeout: 30000, queueMeta: { type: 'HOLD', barcodeId: trackingId, orderId: order.orderId || order.shopifyOrderId, customerName } }
-    );
-    if (response.data?.success !== true) throw new Error(response.data?.message || 'WhatsApp provider rejected the Hold message.');
+      `⚠️ Hi ${customerName},\n\n` +
+      `Your ATWOK order ${orderId} is currently on hold at your local post office.\n\n` +
+      `📦 Product: ${product}\n\n` +
+      `🚨 We kindly request you to collect your parcel from the post office as soon as possible.\n\n` +
+      `🔗 You can track your shipment using the button below to check the post office details.\n\n` +
+      `If you need any assistance, please reply to this message.\n\n` +
+      `Thank you,\nATWOK Team`;
 
     await eventRef.set({
       status: 'SENT', phone, message, trackingId,
-      sentAt: FieldValue.serverTimestamp(), error: ''
+      sentAt: FieldValue.serverTimestamp(), error: '',
+      provider: 'META', messageId: sent.messageId, templateName: META_ORDER_HOLD_TEMPLATE
     }, { merge: true });
     await saveWhatsAppAutomationLog('HOLD', {
       status: 'SENT', orderDocId: String(order.id || ''), shopifyOrderId: String(order.orderId || ''),
       customerName, phone, product, trackingId
     });
-    return res.json({ success: true, message: 'Hold notification sent.' });
+    return res.json({ success: true, provider: 'meta', messageId: sent.messageId, message: 'Hold notification sent.' });
   } catch (error) {
     const detail = error?.response?.data?.message || error.message || 'Hold notification failed.';
     await eventRef.set({ status: error?.code === 'ECONNABORTED' ? 'UNKNOWN' : 'FAILED', error: detail, failedAt: FieldValue.serverTimestamp() }, { merge: true }).catch(() => {});
