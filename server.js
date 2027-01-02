@@ -795,6 +795,66 @@ function requireWhatsAppHubSessionOnly(req, res, next) {
   return next();
 }
 
+
+// ============================================================
+// META WHATSAPP CLOUD API — SECURE MEDIA DOWNLOAD
+// Meta media URLs require the server-side access token. The browser
+// authenticates with its ATWOK Hub session and receives the media bytes.
+// ============================================================
+app.get('/api/meta/whatsapp/media/:mediaId', requireWhatsAppHubSessionOnly, async (req, res) => {
+  try {
+    if (!META_WHATSAPP_ACCESS_TOKEN) {
+      return res.status(503).json({ success: false, message: 'Meta WhatsApp access token is not configured.' });
+    }
+
+    const mediaId = String(req.params.mediaId || '').trim();
+    if (!/^[A-Za-z0-9_-]{5,256}$/.test(mediaId)) {
+      return res.status(400).json({ success: false, message: 'Invalid Meta media ID.' });
+    }
+
+    const graphVersion = META_GRAPH_API_VERSION.replace(/^\/+|\/+$/g, '');
+    const metadataResponse = await axios.get(
+      `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(mediaId)}`,
+      {
+        headers: { Authorization: `Bearer ${META_WHATSAPP_ACCESS_TOKEN}` },
+        timeout: 30000
+      }
+    );
+
+    const mediaUrl = String(metadataResponse.data?.url || '');
+    if (!mediaUrl) {
+      return res.status(502).json({ success: false, message: 'Meta did not return a media download URL.' });
+    }
+
+    const mediaResponse = await axios.get(mediaUrl, {
+      responseType: 'arraybuffer',
+      headers: { Authorization: `Bearer ${META_WHATSAPP_ACCESS_TOKEN}` },
+      timeout: 60000,
+      maxContentLength: 25 * 1024 * 1024,
+      maxBodyLength: 25 * 1024 * 1024
+    });
+
+    const bytes = Buffer.from(mediaResponse.data);
+    const contentType = String(
+      mediaResponse.headers?.['content-type'] || metadataResponse.data?.mime_type || 'application/octet-stream'
+    ).split(';')[0].trim();
+
+    res.set('Content-Type', contentType);
+    res.set('Content-Length', String(bytes.length));
+    res.set('Content-Disposition', 'inline');
+    res.set('Cache-Control', 'private, no-store');
+    return res.status(200).send(bytes);
+  } catch (error) {
+    const metaError = error.response?.data?.error;
+    console.error('Meta WhatsApp media download failed:', metaError?.message || error.message || error);
+    const status = Number(error.response?.status);
+    return res.status(status >= 400 && status < 500 ? status : 502).json({
+      success: false,
+      message: metaError?.message || 'WhatsApp media could not be retrieved from Meta.'
+    });
+  }
+});
+
 app.post('/api/meta/whatsapp/send-text', requireWhatsAppHubSessionOnly, async (req, res) => {
   try {
     if (!META_WHATSAPP_ACCESS_TOKEN || !META_WHATSAPP_PHONE_NUMBER_ID) {
