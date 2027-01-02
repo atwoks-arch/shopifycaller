@@ -32,7 +32,7 @@ app.use(express.json({
 }));
 
 // Deployment diagnostic: open /api/health to confirm which backend build is live.
-const ATWOK_API_BUILD = 'atwok-meta-dispatch-template-v1';
+const ATWOK_API_BUILD = 'atwok-meta-dispatch-template-v2';
 app.get('/api/health', (req, res) => {
   res.status(200).json({
     success: true,
@@ -1855,10 +1855,11 @@ const AUTO_ORDER_CONFIRMATION_TEMPLATE =
 const META_ORDER_CONFIRMATION_TEMPLATE = 'atwok_order_confirmation';
 const META_ORDER_CONFIRMATION_LANGUAGE = 'en';
 
-// Sends the approved Meta template. The approved template has two body
-// variables: {{1}} customer name and {{2}} Shopify order ID, plus two
-// quick-reply buttons. Other WhatsApp automations remain unchanged.
-async function sendMetaOrderConfirmationTemplate(phone, customerName, orderId) {
+// Sends the approved Meta template. Body variables:
+// {{1}} customer name, {{2}} Shopify order ID, {{3}} product name.
+// The Meta template must be approved with all three body placeholders,
+// plus the existing two quick-reply buttons. Other automations remain unchanged.
+async function sendMetaOrderConfirmationTemplate(phone, customerName, orderId, productName) {
   if (!META_WHATSAPP_ACCESS_TOKEN || !META_WHATSAPP_PHONE_NUMBER_ID) {
     throw new Error('Meta WhatsApp is not configured. Add META_WHATSAPP_ACCESS_TOKEN and META_WHATSAPP_PHONE_NUMBER_ID in Render.');
   }
@@ -1879,7 +1880,8 @@ async function sendMetaOrderConfirmationTemplate(phone, customerName, orderId) {
           type: 'body',
           parameters: [
             { type: 'text', text: String(customerName || 'Customer') },
-            { type: 'text', text: String(orderId || '') }
+            { type: 'text', text: String(orderId || '') },
+            { type: 'text', text: String(productName || 'Product') }
           ]
         },
         {
@@ -1910,9 +1912,9 @@ async function sendMetaOrderConfirmationTemplate(phone, customerName, orderId) {
     to,
     messageId,
     type: 'template',
-    body: `ATWOK order confirmation template sent.\\nCustomer: ${String(customerName || 'Customer')}\\nOrder: ${String(orderId || '')}`,
+    body: `ATWOK order confirmation\\nCustomer: ${String(customerName || 'Customer')}\\nOrder: ${String(orderId || '')}\\nProduct: ${String(productName || 'Product')}`,
     templateName: META_ORDER_CONFIRMATION_TEMPLATE,
-    templateParameters: [customerName || 'Customer', orderId || ''],
+    templateParameters: [customerName || 'Customer', orderId || '', productName || 'Product'],
     source: 'META_ORDER_CONFIRMATION_TEMPLATE'
   });
   return { messageId, to, response: response.data };
@@ -2180,7 +2182,7 @@ async function sendAutomaticOrderConfirmation(orderDocId) {
 
   const orderId = String(order.shopifyOrderId || order.orderId || orderDocId);
   try {
-    const sent = await sendMetaOrderConfirmationTemplate(phone, order.customerName || 'Customer', orderId);
+    const sent = await sendMetaOrderConfirmationTemplate(phone, order.customerName || 'Customer', orderId, claim.product);
     await orderRef.set({
       whatsappConfirmation: {
         status: 'SENT', sentAt: FieldValue.serverTimestamp(),
@@ -2442,7 +2444,7 @@ async function processWhatsAppBulkConfirmationQueue(jobId, orderIds, template) {
       console.log(`Meta template confirmation: order=${requestedId}, firestoreDoc=${orderDoc.id}, product="${productName}"`);
 
       attemptedProviderSend = true;
-      const sent = await sendMetaOrderConfirmationTemplate(phone, order.customerName || 'Customer', requestedId);
+      const sent = await sendMetaOrderConfirmationTemplate(phone, order.customerName || 'Customer', requestedId, productName);
 
       await orderDoc.ref.set({
         whatsappConfirmation: {
