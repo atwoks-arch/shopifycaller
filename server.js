@@ -147,8 +147,12 @@ app.post('/api/meta/whatsapp/webhook', async (req, res) => {
             wabaId: entry.id || '',
             receivedAt: FieldValue.serverTimestamp()
           }));
-          // Process exact Meta quick-reply payloads only; typed YES is ignored.
+          // Keep order quick-replies separate from ordinary customer messages.
+          // Button/list replies continue through the existing order workflow only.
           writes.push(processMetaOrderButtonReply(message, value.metadata || null));
+          if (!message?.button?.payload && !message?.interactive?.button_reply?.id && !message?.interactive?.list_reply?.id) {
+            writes.push(processMetaCustomerMessageAcknowledgement(message));
+          }
         }
 
         for (const status of statuses) {
@@ -1944,6 +1948,84 @@ async function sendMetaOrderButtonReply(phone, body) {
     source: 'META_ORDER_QUICK_REPLY_AUTOMATION', receivedAt: FieldValue.serverTimestamp()
   });
   return { messageId, to };
+}
+
+const META_CUSTOMER_AUTO_ACK_TEXT = `👋 Thank you for contacting ATWOK!\n\n🤖 This is an automated response.\n\nWe've received your message. Our team will review it and get back to you shortly.\n\nPlease don't worry if you don't receive an immediate reply. We're here to help! ❤️\n\nThank you for choosing ATWOK!`;
+const META_CUSTOMER_AUTO_ACK_WINDOW_MS = 5 * 60 * 1000;
+
+async function processMetaCustomerMessageAcknowledgement(message) {
+  // Only acknowledge actual customer messages, not delivery/read/status events
+  // or interactive order actions. Ignore unsupported event types safely.
+  const type = String(message?.type || '').toLowerCase();
+  if (!['text', 'image', 'audio', 'video', 'document', 'sticker', 'location', 'contacts'].includes(type)) return;
+  if (message?.button?.payload || message?.interactive?.button_reply?.id || message?.interactive?.list_reply?.id) return;
+  if (!META_WHATSAPP_ACCESS_TOKEN || !META_WHATSAPP_PHONE_NUMBER_ID) {
+    console.warn('Skipping customer auto-acknowledgement: Meta WhatsApp is not configured.');
+    return;
+  }
+
+  let to;
+  try { to = normalizeWhatsAppPhone(message?.from || ''); }
+  catch { console.warn('Skipping customer auto-acknowledgement: invalid sender phone.'); return; }
+
+  const inboundMessageId = String(message?.id || '').trim();
+  if (!inboundMessageId) return;
+  const stateRef = db.collection('metaWhatsAppAutoAcknowledgements').doc(to);
+  const now = Date.now();
+  const claim = await db.runTransaction(async transaction => {
+    const snapshot = await transaction.get(stateRef);
+    const state = snapshot.exists ? snapshot.data() || {} : {};
+    // Meta can retry the same webhook. Never process the same inbound ID twice.
+    if (state.lastInboundMessageId === inboundMessageId) return false;
+    const lastSentAtMs = Number(state.lastSentAtMs || 0);
+    if (lastSentAtMs && now - lastSentAtMs < META_CUSTOMER_AUTO_ACK_WINDOW_MS) {
+      transaction.set(stateRef, { lastInboundMessageId: inboundMessageId, lastInboundAt: FieldValue.serverTimestamp() }, { merge: true });
+      return false;
+    }
+    transaction.set(stateRef, {
+      lastInboundMessageId: inboundMessageId,
+      lastSentAtMs: now,
+      lastInboundAt: FieldValue.serverTimestamp(),
+      status: 'SENDING'
+    }, { merge: true });
+    return true;
+  });
+  if (!claim) return;
+
+  try {
+    const graphVersion = META_GRAPH_API_VERSION.replace(/^\/+|\/+$/g, '');
+    const endpoint = `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(META_WHATSAPP_PHONE_NUMBER_ID)}/messages`;
+    const response = await axios.post(endpoint, {
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to,
+      type: 'text',
+      text: { preview_url: false, body: META_CUSTOMER_AUTO_ACK_TEXT }
+    }, {
+      headers: { Authorization: `Bearer ${META_WHATSAPP_ACCESS_TOKEN}`, 'Content-Type': 'application/json' },
+      timeout: 30000
+    });
+    const messageId = response.data?.messages?.[0]?.id || '';
+    if (!messageId) throw new Error('Meta did not confirm the automated acknowledgement.');
+    await db.collection('metaWhatsAppMessages').add({
+      direction: 'outgoing', to, phone: to, messageId,
+      message: { id: messageId, from: META_WHATSAPP_PHONE_NUMBER_ID, to,
+        timestamp: String(Math.floor(Date.now() / 1000)), type: 'text', text: { body: META_CUSTOMER_AUTO_ACK_TEXT } },
+      phoneNumberId: META_WHATSAPP_PHONE_NUMBER_ID,
+      source: 'META_CUSTOMER_AUTO_ACKNOWLEDGEMENT', receivedAt: FieldValue.serverTimestamp()
+    });
+    await stateRef.set({ status: 'SENT', lastSentAtMs: now, lastOutboundMessageId: messageId, sentAt: FieldValue.serverTimestamp() }, { merge: true });
+    console.log(`ATWOK customer auto-acknowledgement sent: ${to}, inbound=${inboundMessageId}`);
+  } catch (error) {
+    // Allow a later customer message to retry immediately after a send failure.
+    await db.runTransaction(async transaction => {
+      const snapshot = await transaction.get(stateRef);
+      if (snapshot.exists && snapshot.data()?.lastInboundMessageId === inboundMessageId) {
+        transaction.set(stateRef, { status: 'FAILED', lastSentAtMs: 0, error: String(error?.response?.data?.error?.message || error?.message || 'Acknowledgement failed.').slice(0, 300) }, { merge: true });
+      }
+    }).catch(() => {});
+    console.error('ATWOK customer auto-acknowledgement failed:', error?.response?.data?.error?.message || error?.message || error);
+  }
 }
 
 async function processMetaOrderButtonReply(message) {
