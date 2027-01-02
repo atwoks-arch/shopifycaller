@@ -452,6 +452,10 @@ function normalizeWhatsAppPhone(phone) {
 // Keep the shared Firestore in-flight lock and duplicate protections intact.
 const WHATSAPP_GLOBAL_GAP_MS = 0;
 const WHATSAPP_BACKLOG_EXTRA_MS = 0;
+// Short stale-lock recovery window; the active sender renews this lease while
+// its provider request is running, so long requests remain protected.
+const WHATSAPP_SEND_LOCK_LEASE_MS = 15000;
+const WHATSAPP_SEND_LOCK_RENEW_MS = 5000;
 const whatsappControlRef = db.collection('systemSettings').doc('whatsappAutomationControl');
 const whatsappQueueRef = db.collection('systemSettings').doc('whatsappGlobalSendQueue');
 const whatsappQueueTicketsRef = whatsappQueueRef.collection('tickets');
@@ -560,7 +564,7 @@ async function sendWhatsAppThroughGlobalQueue(url, payload, config = {}) {
         }
         transaction.set(whatsappQueueRef, {
           inFlightTicketId: ticketRef.id,
-          inFlightLeaseUntilMs: now + 60000,
+          inFlightLeaseUntilMs: now + WHATSAPP_SEND_LOCK_LEASE_MS,
           inFlightStartedAtMs: now
         }, { merge: true });
         transaction.set(ticketRef, { status: 'SENDING', startedAt: FieldValue.serverTimestamp() }, { merge: true });
@@ -569,10 +573,36 @@ async function sendWhatsAppThroughGlobalQueue(url, payload, config = {}) {
       if (!acquiredSendLock) await sleep(500);
     }
 
+    let leaseRenewalTimer = null;
+    let stopLeaseRenewal = false;
+    const renewSendLease = async () => {
+      if (stopLeaseRenewal) return;
+      try {
+        await db.runTransaction(async transaction => {
+          const queueSnap = await transaction.get(whatsappQueueRef);
+          if (String(queueSnap.data()?.inFlightTicketId || '') !== ticketRef.id) return;
+          transaction.set(whatsappQueueRef, {
+            inFlightLeaseUntilMs: Date.now() + WHATSAPP_SEND_LOCK_LEASE_MS
+          }, { merge: true });
+        });
+      } catch (renewError) {
+        console.error('WhatsApp send-lock renewal failed:', renewError?.message || renewError);
+      }
+      if (!stopLeaseRenewal) {
+        leaseRenewalTimer = setTimeout(renewSendLease, WHATSAPP_SEND_LOCK_RENEW_MS);
+      }
+    };
+    leaseRenewalTimer = setTimeout(renewSendLease, WHATSAPP_SEND_LOCK_RENEW_MS);
+
     try {
       // Once this worker owns the global send lock, let this in-flight request
       // finish even if the pause toggle changes; subsequent jobs remain paused.
+      // Renew the lease while sending so a legitimate slow request is not
+      // mistaken for a dead worker. If the process crashes, the lease expires
+      // after 15 seconds instead of leaving the queue blocked for 60 seconds.
       const response = await axios.post(url, payload, requestConfig);
+      stopLeaseRenewal = true;
+      if (leaseRenewalTimer) clearTimeout(leaseRenewalTimer);
       if (response.data?.success !== true) {
         const providerError = new Error(response.data?.message || 'WhatsApp provider rejected the message.');
         providerError.response = { data: response.data, status: response.status };
@@ -587,6 +617,8 @@ async function sendWhatsAppThroughGlobalQueue(url, payload, config = {}) {
       }).catch(() => {});
       return response;
     } catch (error) {
+      stopLeaseRenewal = true;
+      if (leaseRenewalTimer) clearTimeout(leaseRenewalTimer);
       await db.runTransaction(async transaction => {
         const queueSnap = await transaction.get(whatsappQueueRef);
         if (String(queueSnap.data()?.inFlightTicketId || '') === ticketRef.id) {
